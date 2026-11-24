@@ -1,0 +1,21 @@
+[project]
+name = "scrolllab"
+version = "0.1.0"
+description = "Crops of Vesuvius Challenge segments for ink detection"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "huggingface_hub==2.4.0",
+    "imagecodecs",
+    "numpy",
+    "tifffile",
+    "zarr",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+markers = ["live: fetches a real chunk from the bucket"]
+addopts = "-m 'not live'"
