@@ -1,3 +1,4 @@
+import imagecodecs
 import numpy as np
 import pytest
 
@@ -18,6 +19,19 @@ def test_rescale():
     out = run.rescale(np.array([0, 64, 128, 191, 255], dtype=np.uint8))
     assert out.dtype == np.uint8
     assert out.tolist() == [0, 0, 128, 254, 255]
+
+
+def test_shrink():
+    out = run.shrink(np.zeros((5820, 5240), dtype=np.uint8))
+    assert out.shape == (1940, 1747)
+    assert out.dtype == np.uint8
+    assert out.flags.c_contiguous
+    imagecodecs.png_encode(out)
+
+
+@pytest.mark.parametrize("width", [2000, 1999, 1])
+def test_shrink_keeps_narrow_array(width):
+    assert run.shrink(np.zeros((300, width), dtype=np.uint8)).shape == (300, width)
 
 
 @pytest.mark.parametrize("gpu, seconds, usd", [("T4", 100, 0.0164), ("H100", 3600, 3.9492)])

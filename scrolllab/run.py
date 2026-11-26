@@ -44,3 +44,8 @@ def record(seed, step, gpu, card, batch_size, oom_retry, wall_seconds, peak_memo
 def rescale(p):
     # Truncation, not rounding: 64, 128 and 191 land on exact halves.
     return (((p / 255 - 0.25) / 0.5).clip(0, 1) * 255).astype("uint8")
+
+
+def shrink(a, max_width=2000):
+    k = -(-a.shape[1] // max_width)
+    return a[::k, ::k].copy()

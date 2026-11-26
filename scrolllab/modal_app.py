@@ -97,7 +97,7 @@ def infer(seed, step, gpu):
     shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
     height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seed, step)).split())
     record = run.record(seed, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width)
-    Path(run.output(seed, step)).with_name("run.json").write_text(json.dumps(record, indent=2))
+    Path(run.output(seed, step)).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
 
@@ -115,9 +115,8 @@ def main(seed: int = 42, step: int = 20000, gpu: str = "T4"):
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))
     (out / "run.json").write_text(json.dumps(record, indent=2))
-    k = -(-record["width"] // 2000)
-    png = imagecodecs.png_encode(run.rescale(tifffile.imread(out / f"{name}.tif"))[::k, ::k])
-    (out / "rescaled.png").write_bytes(png)
     Path("results").mkdir(exist_ok=True)
     with open("results/log.jsonl", "a") as log:
         log.write(json.dumps(record | {"date": date.today().isoformat()}) + "\n")
+    png = imagecodecs.png_encode(run.shrink(run.rescale(tifffile.imread(out / f"{name}.tif"))))
+    (out / "rescaled.png").write_bytes(png)
