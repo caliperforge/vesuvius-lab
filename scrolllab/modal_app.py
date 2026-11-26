@@ -1,0 +1,123 @@
+import json
+import subprocess
+import threading
+import time
+from datetime import date
+from pathlib import Path
+
+import modal
+
+from scrolllab import run
+
+W035 = (
+    "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/"
+    "surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/"
+)
+VILLA = "/villa/vesuvius"
+VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
+
+IMAGE = (
+    modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
+    .env({"DEBIAN_FRONTEND": "noninteractive"})
+    .apt_install(
+        "build-essential", "cmake", "curl", "git", "libblosc-dev", "libblosc2-dev", "libboost-dev", "libceres-dev",
+        "libconcurrentqueue-dev", "libcurl4-openssl-dev", "libeigen3-dev", "liblz4-dev", "libopencv-contrib-dev",
+        "libopencv-dev", "libsuitesparse-dev", "libjpeg-dev", "libpng-dev", "libtiff-dev", "libzstd-dev",
+        "ninja-build", "nlohmann-json3-dev", "pkg-config", "qt6-base-dev", "zlib1g-dev", "libsqlite3-dev",
+        "libssl-dev",
+    )
+    .pip_install("uv")
+    .run_commands(
+        "mkdir /villa && cd /villa && git init -q && git remote add origin https://github.com/ScrollPrize/villa.git"
+        f" && git fetch -q --depth 1 origin {run.VILLA_COMMIT} && git checkout -q FETCH_HEAD"
+    )
+    .run_commands("cd /villa/vesuvius && uv sync --extra models")
+    .pip_install("awscli")
+    .add_local_python_source("scrolllab")
+)
+VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
+
+app = modal.App("scrolllab")
+
+
+def _out(*args):
+    return subprocess.run(args, cwd=VILLA, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _bytes(path):
+    p = Path(path)
+    return sum(f.stat().st_size for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file())
+
+
+@app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=3600)
+def fetch(step):
+    if not Path(run.INPUT, ".zgroup").exists():
+        subprocess.run(["aws", "s3", "sync", "--no-sign-request", W035, run.INPUT], check=True)
+    for seed in (42, 43):
+        if not Path(run.checkpoint(seed, step)).exists():
+            name = f"hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
+            subprocess.run(
+                [*VILLA_PYTHON, "hf", "download", "scrollprize/ink_9um", name, "--local-dir", "/vol/checkpoints/ink_9um"],
+                cwd=VILLA,
+                check=True,
+            )
+    for path in (run.INPUT, run.checkpoint(42, step), run.checkpoint(43, step)):
+        print(f"{path}: {_bytes(path)} bytes")
+    VOLUME.commit()
+
+
+def _attempt(seed, step, batch_size):
+    proc = subprocess.Popen(run.command(seed, step, batch_size), cwd=VILLA, stderr=subprocess.PIPE, text=True)
+    peak = [0]
+
+    def sample():
+        while proc.poll() is None:
+            peak[0] = max(peak[0], int(_out("nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits")))
+            time.sleep(2)
+
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    _, stderr = proc.communicate()
+    sampler.join()
+    return proc.returncode, stderr, peak[0]
+
+
+@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
+def infer(seed, step, gpu):
+    start = time.monotonic()
+    batch_size, oom_retry = 4, False
+    code, stderr, peak = _attempt(seed, step, batch_size)
+    if code and "out of memory" in stderr:
+        batch_size, oom_retry = 1, True
+        code, stderr, peak = _attempt(seed, step, batch_size)
+    if code:
+        raise subprocess.CalledProcessError(code, run.command(seed, step, batch_size), stderr=stderr)
+    wall_seconds = time.monotonic() - start
+    card = _out("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+    shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
+    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seed, step)).split())
+    record = run.record(seed, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width)
+    Path(run.output(seed, step)).with_name("run.json").write_text(json.dumps(record, indent=2))
+    VOLUME.commit()
+    return record
+
+
+@app.local_entrypoint()
+def main(seed: int = 42, step: int = 20000, gpu: str = "T4"):
+    # The container's Python has neither, and it imports this module.
+    import imagecodecs
+    import tifffile
+
+    fetch.remote(step)
+    record = infer.with_options(gpu=gpu).remote(seed, step, gpu)
+    name = f"w035_seed{seed}_step{step}"
+    out = Path("data/runs", name)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))
+    (out / "run.json").write_text(json.dumps(record, indent=2))
+    k = -(-record["width"] // 2000)
+    png = imagecodecs.png_encode(run.rescale(tifffile.imread(out / f"{name}.tif"))[::k, ::k])
+    (out / "rescaled.png").write_bytes(png)
+    Path("results").mkdir(exist_ok=True)
+    with open("results/log.jsonl", "a") as log:
+        log.write(json.dumps(record | {"date": date.today().isoformat()}) + "\n")

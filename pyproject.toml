@@ -7,6 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "huggingface_hub==2.4.0",
     "imagecodecs",
+    "modal==1.6.4",
     "numpy",
     "tifffile",
     "zarr",
