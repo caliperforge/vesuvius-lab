@@ -66,8 +66,8 @@ def fetch(step):
     VOLUME.commit()
 
 
-def _attempt(seed, step, batch_size):
-    proc = subprocess.Popen(run.command(seed, step, batch_size), cwd=VILLA, stderr=subprocess.PIPE, text=True)
+def _attempt(seeds, step, batch_size):
+    proc = subprocess.Popen(run.command(seeds, step, batch_size), cwd=VILLA, stderr=subprocess.PIPE, text=True)
     peak = [0]
 
     def sample():
@@ -83,34 +83,35 @@ def _attempt(seed, step, batch_size):
 
 
 @app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
-def infer(seed, step, gpu):
+def infer(seeds, step, gpu):
     start = time.monotonic()
     batch_size, oom_retry = 4, False
-    code, stderr, peak = _attempt(seed, step, batch_size)
+    code, stderr, peak = _attempt(seeds, step, batch_size)
     if code and "out of memory" in stderr:
         batch_size, oom_retry = 1, True
-        code, stderr, peak = _attempt(seed, step, batch_size)
+        code, stderr, peak = _attempt(seeds, step, batch_size)
     if code:
-        raise subprocess.CalledProcessError(code, run.command(seed, step, batch_size), stderr=stderr)
+        raise subprocess.CalledProcessError(code, run.command(seeds, step, batch_size), stderr=stderr)
     wall_seconds = time.monotonic() - start
     card = _out("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
     shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
-    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seed, step)).split())
-    record = run.record(seed, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width)
-    Path(run.output(seed, step)).with_suffix(".json").write_text(json.dumps(record, indent=2))
+    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seeds, step)).split())
+    record = run.record(seeds, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width)
+    Path(run.output(seeds, step)).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
 
 
 @app.local_entrypoint()
-def main(seed: int = 42, step: int = 20000, gpu: str = "T4"):
+def main(seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False):
     # The container's Python has neither, and it imports this module.
     import imagecodecs
     import tifffile
 
+    seeds = (42, 43) if ensemble else (seed,)
     fetch.remote(step)
-    record = infer.with_options(gpu=gpu).remote(seed, step, gpu)
-    name = f"w035_seed{seed}_step{step}"
+    record = infer.with_options(gpu=gpu).remote(seeds, step, gpu)
+    name = run.name(seeds, step)
     out = Path("data/runs", name)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))

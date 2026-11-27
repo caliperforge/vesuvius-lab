@@ -6,13 +6,27 @@ from scrolllab import run
 
 
 def test_command():
-    assert run.command(42, 20000, 4) == [
+    assert run.command((42,), 20000, 4) == [
         "uv", "run", "--extra", "models", "--no-sync", "python", "-m", "vesuvius.ink_detection.inference.infer",
         "/vol/w035/w035_9um.zarr",
         "/vol/checkpoints/ink_9um/hybrid_3d2d-seed42/step-020000.pth",
         "/vol/predictions/w035_seed42_step20000.tif",
         "--overlap", "0.5", "--blend-mode", "hann", "--batch-size", "4",
     ]
+
+
+def test_ensemble_command():
+    command = run.command((42, 43), 20000, 4)
+    assert command == [
+        "uv", "run", "--extra", "models", "--no-sync", "python", "-m", "vesuvius.ink_detection.inference.infer",
+        "/vol/w035/w035_9um.zarr",
+        "/vol/checkpoints/ink_9um/hybrid_3d2d-seed42/step-020000.pth",
+        "/vol/predictions/w035_ensemble_step20000.tif",
+        "--ensemble-checkpoint", "/vol/checkpoints/ink_9um/hybrid_3d2d-seed43/step-020000.pth",
+        "--overlap", "0.5", "--blend-mode", "hann", "--batch-size", "4",
+    ]
+    assert command.count(run.checkpoint(42, 20000)) == 1
+    assert command.count(run.checkpoint(43, 20000)) == 1
 
 
 def test_rescale():
@@ -45,10 +59,11 @@ def test_cost_refuses_unpriced_card():
 
 
 def test_record():
-    record = run.record(42, 20000, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000)
+    record = run.record((42, 43), 20000, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000)
     assert record.keys() == {
-        "villa_commit", "checkpoint", "input", "card", "batch_size", "oom_retry", "command",
+        "villa_commit", "seeds", "checkpoint", "input", "card", "batch_size", "oom_retry", "command",
         "wall_seconds", "peak_memory_mib", "height", "width", "price_per_second", "cost_usd",
     }
+    assert record["seeds"] == [42, 43]
     assert record["cost_usd"] == run.cost("L4", 50.0)
-    assert record["command"] == run.command(42, 20000, 1)
+    assert record["command"] == run.command((42, 43), 20000, 1)
