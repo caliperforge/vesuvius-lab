@@ -7,12 +7,8 @@ from pathlib import Path
 
 import modal
 
-from scrolllab import run
+from scrolllab import pool, run
 
-W035 = (
-    "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/"
-    "surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/"
-)
 VILLA = "/villa/vesuvius"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
 
@@ -32,7 +28,7 @@ IMAGE = (
         f" && git fetch -q --depth 1 origin {run.VILLA_COMMIT} && git checkout -q FETCH_HEAD"
     )
     .run_commands("cd /villa/vesuvius && uv sync --extra models")
-    .pip_install("awscli")
+    .pip_install("awscli", "numpy==2.5.5", "zarr==3.4.2")
     .add_local_python_source("scrolllab")
 )
 VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
@@ -50,9 +46,11 @@ def _bytes(path):
 
 
 @app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=3600)
-def fetch(step):
-    if not Path(run.INPUT, ".zgroup").exists():
-        subprocess.run(["aws", "s3", "sync", "--no-sign-request", W035, run.INPUT], check=True)
+def fetch(segment, source, dest, step):
+    if not Path(run.input_path(segment), ".zgroup").exists():
+        subprocess.run(["aws", "s3", "sync", "--no-sign-request", source, dest], check=True)
+        if segment != "w035":
+            pool.pool(str(Path(dest).parent), segment, Path(run.input_path(segment)).parent)
     for seed in (42, 43):
         if not Path(run.checkpoint(seed, step)).exists():
             name = f"hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
@@ -61,13 +59,13 @@ def fetch(step):
                 cwd=VILLA,
                 check=True,
             )
-    for path in (run.INPUT, run.checkpoint(42, step), run.checkpoint(43, step)):
+    for path in (run.input_path(segment), run.checkpoint(42, step), run.checkpoint(43, step)):
         print(f"{path}: {_bytes(path)} bytes")
     VOLUME.commit()
 
 
-def _attempt(seeds, step, batch_size):
-    proc = subprocess.Popen(run.command(seeds, step, batch_size), cwd=VILLA, stderr=subprocess.PIPE, text=True)
+def _attempt(seeds, step, batch_size, segment):
+    proc = subprocess.Popen(run.command(seeds, step, batch_size, segment), cwd=VILLA, stderr=subprocess.PIPE, text=True)
     peak = [0]
 
     def sample():
@@ -83,35 +81,36 @@ def _attempt(seeds, step, batch_size):
 
 
 @app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
-def infer(seeds, step, gpu):
+def infer(seeds, step, gpu, segment):
     start = time.monotonic()
     batch_size, oom_retry = 4, False
-    code, stderr, peak = _attempt(seeds, step, batch_size)
+    code, stderr, peak = _attempt(seeds, step, batch_size, segment)
     if code and "out of memory" in stderr:
         batch_size, oom_retry = 1, True
-        code, stderr, peak = _attempt(seeds, step, batch_size)
+        code, stderr, peak = _attempt(seeds, step, batch_size, segment)
     if code:
-        raise subprocess.CalledProcessError(code, run.command(seeds, step, batch_size), stderr=stderr)
+        raise subprocess.CalledProcessError(code, run.command(seeds, step, batch_size, segment), stderr=stderr)
     wall_seconds = time.monotonic() - start
     card = _out("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
     shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
-    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seeds, step)).split())
-    record = run.record(seeds, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width)
-    Path(run.output(seeds, step)).with_suffix(".json").write_text(json.dumps(record, indent=2))
+    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seeds, step, segment)).split())
+    record = run.record(seeds, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, segment)
+    Path(run.output(seeds, step, segment)).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
 
 
 @app.local_entrypoint()
-def main(seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False):
+def main(seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = ""):
     # The container's Python has neither, and it imports this module.
     import imagecodecs
     import tifffile
 
     seeds = (42, 43) if ensemble else (seed,)
-    fetch.remote(step)
-    record = infer.with_options(gpu=gpu).remote(seeds, step, gpu)
-    name = run.name(seeds, step)
+    source, dest = run.sync(segment, src)
+    fetch.remote(segment, source, dest, step)
+    record = infer.with_options(gpu=gpu).remote(seeds, step, gpu, segment)
+    name = run.name(seeds, step, segment)
     out = Path("data/runs", name)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))

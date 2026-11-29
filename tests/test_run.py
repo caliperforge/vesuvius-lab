@@ -29,6 +29,26 @@ def test_ensemble_command():
     assert command.count(run.checkpoint(43, 20000)) == 1
 
 
+@pytest.mark.parametrize("src", ["s3://b/x.zarr/", "s3://b/x.zarr"])
+def test_segment_paths(src):
+    assert run.sync("w035", "") == (run.W035, "/vol/w035/w035_9um.zarr")
+    assert run.sync("pherc1667-w029", src) == ("s3://b/x.zarr/2/", "/vol/pherc1667-w029/pherc1667-w029.zarr/2")
+    assert run.input_path("pherc1667-w029") == "/vol/pherc1667-w029/pherc1667-w029_9um.zarr"
+    command = run.command((42,), 75000, 4, "pherc0814-46527")
+    assert command[8:11] == [
+        "/vol/pherc0814-46527/pherc0814-46527_9um.zarr",
+        "/vol/checkpoints/ink_9um/hybrid_3d2d-seed42/step-075000.pth",
+        "/vol/predictions/pherc0814-46527_seed42_step75000.tif",
+    ]
+    assert run.name((42, 43), 75000, "pherc0814-46527") == "pherc0814-46527_ensemble_step75000"
+
+
+@pytest.mark.parametrize("segment, src", [("w035", "s3://b/x.zarr/"), ("pherc1667-w029", "")])
+def test_sync_refuses_unpaired_src(segment, src):
+    with pytest.raises(ValueError, match="--src"):
+        run.sync(segment, src)
+
+
 def test_rescale():
     out = run.rescale(np.array([0, 64, 128, 191, 255], dtype=np.uint8))
     assert out.dtype == np.uint8
