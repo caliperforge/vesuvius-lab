@@ -35,8 +35,18 @@ def shared(a, b):
     return int(np.count_nonzero((a > 0) & (b > 0)))
 
 
-def read_zarr(path):
-    return np.asarray(zarr.open_array(str(path), mode="r")[:])
+def read_zarr(path, channel=None):
+    array_path = path
+    if (path / ".zgroup").exists():
+        array_path = path / "0"
+        if channel is None:
+            channel = json.loads((path / ".zattrs").read_text()).get("annotation_center_channel")
+    array = np.asarray(zarr.open_array(str(array_path), mode="r")[:])
+    if array.ndim == 3:
+        if channel is None:
+            raise ValueError(f"{path} is 3D with no annotation_center_channel; --channel is needed")
+        array = array[channel]
+    return array, channel
 
 
 def main():
@@ -45,17 +55,19 @@ def main():
     parser.add_argument("--labels", type=Path)
     parser.add_argument("--mask", type=Path)
     parser.add_argument("--check-disjoint", type=Path, nargs=2, metavar=("SUPERVISION", "VALIDATION"))
+    parser.add_argument("--channel", type=int)
     args = parser.parse_args()
     if args.check_disjoint:
         sup, val = args.check_disjoint
-        print(json.dumps({"supervision": sup.name, "validation": val.name, "shared_pixels": shared(read_zarr(sup), read_zarr(val))}))
+        print(json.dumps({"supervision": sup.name, "validation": val.name, "shared_pixels": shared(read_zarr(sup)[0], read_zarr(val)[0])}))
         return
     if not (args.pred and args.labels and args.mask):
         parser.error("--pred, --labels and --mask are required without --check-disjoint")
     segment = args.labels.name.removesuffix("_inklabels.zarr")
     mask = args.mask.name.removeprefix(f"{segment}_").removesuffix(".zarr")
-    result = score(tifffile.imread(args.pred), read_zarr(args.labels), read_zarr(args.mask))
-    print(json.dumps({"segment": segment, "mask": mask, **result, "pred_sha256": hashlib.sha256(args.pred.read_bytes()).hexdigest()}))
+    labels, channel = read_zarr(args.labels, args.channel)
+    result = score(tifffile.imread(args.pred), labels, read_zarr(args.mask, channel)[0])
+    print(json.dumps({"segment": segment, "mask": mask, "channel": channel, **result, "pred_sha256": hashlib.sha256(args.pred.read_bytes()).hexdigest()}))
 
 
 if __name__ == "__main__":

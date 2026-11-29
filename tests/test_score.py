@@ -20,8 +20,34 @@ def write_zarr(path, array):
         "zarr_format": 2, "shape": array.shape, "chunks": array.shape, "dtype": "|u1", "compressor": None,
         "fill_value": 0, "order": "C", "filters": None, "dimension_separator": ".",
     }))
-    (path / "0.0").write_bytes(array.tobytes())
+    (path / ".".join("0" * array.ndim)).write_bytes(array.tobytes())
     return path
+
+
+def write_group(path, array, attrs):
+    path.mkdir()
+    (path / ".zgroup").write_text(json.dumps({"zarr_format": 2}))
+    (path / ".zattrs").write_text(json.dumps(attrs))
+    write_zarr(path / "0", array)
+    return path
+
+
+def stack(center):
+    array = np.repeat((1 - center)[None], 21, axis=0)
+    array[10] = center
+    return array
+
+
+def score_groups(tmp_path, monkeypatch, capsys, mask, attrs, *flags):
+    tifffile.imwrite(tmp_path / "pred.tif", PERFECT)
+    labels = write_group(tmp_path / "SEG_inklabels.zarr", stack(LABELS), attrs)
+    mask = write_group(tmp_path / "SEG_validation_mask.zarr", mask, attrs)
+    monkeypatch.setattr(
+        sys, "argv", ["score", "--pred", str(tmp_path / "pred.tif"), "--labels", str(labels), "--mask", str(mask), *flags]
+    )
+    score.main()
+    [line] = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return [line[k] for k in ("channel", "ink_pixels", "no_ink_pixels", "balanced_accuracy", "auc")]
 
 
 def test_perfect_prediction_scores_one():
@@ -80,12 +106,30 @@ def test_cli_prints_one_json_line(tmp_path, monkeypatch, capsys):
     assert [json.loads(line) for line in out] == [{
         "segment": "SEG",
         "mask": "validation_mask",
+        "channel": None,
         "ink_pixels": 4,
         "no_ink_pixels": 4,
         "balanced_accuracy": 1.0,
         "auc": 1.0,
         "pred_sha256": hashlib.sha256((tmp_path / "pred.tif").read_bytes()).hexdigest(),
     }]
+
+
+def test_cli_scores_group_on_center_channel(tmp_path, monkeypatch, capsys):
+    assert score_groups(tmp_path, monkeypatch, capsys, stack(MASK), {"annotation_center_channel": 10}) == [10, 4, 4, 1.0, 1.0]
+
+
+def test_cli_channel_picks_labels_and_mask_slice(tmp_path, monkeypatch, capsys):
+    mask = stack(MASK)
+    mask[3] = 1
+    flags = ("--channel", "3")
+    assert score_groups(tmp_path, monkeypatch, capsys, mask, {"annotation_center_channel": 10}, *flags) == [3, 8, 8, 0.0, 0.0]
+
+
+def test_cli_refuses_3d_group_without_channel(tmp_path, monkeypatch, capsys):
+    with pytest.raises(ValueError, match="SEG_inklabels.zarr is 3D with no annotation_center_channel; --channel is needed"):
+        score_groups(tmp_path, monkeypatch, capsys, stack(MASK), {})
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("missing", ["--pred", "--labels", "--mask"])
