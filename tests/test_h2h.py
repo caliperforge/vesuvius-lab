@@ -12,9 +12,10 @@ import pytest
 import tifffile
 import zarr
 
-from scrolllab import h2h, run, score
+from scrolllab import h2h, holdbacks, run, score
 
 SHAPE = (3072, 3072)
+SHAPE_B = (4096, 4096)
 RECORD = {"villa_commit": "abc123", "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5}
 ARM_C = {"43@75000": ("pherc1667-w029_seed43_step75000", (43,)), "ensemble@75000": ("pherc1667-w029_ensemble_step75000", (42, 43))}
 GRID = np.arange(256).reshape(16, 16) / 255
@@ -51,8 +52,14 @@ def windows(a, tiles):
     return [a[t["y"] : t["y"] + 256, t["x"] : t["x"] + 256] for t in tiles["tiles"]]
 
 
-def read_tiles():
-    return json.loads(Path("data/h2h/tiles.json").read_text())
+def read_tiles(out="data/h2h"):
+    return json.loads(Path(out, "tiles.json").read_text())
+
+
+def write_masks_b(validation, supervision):
+    write_zarr("mask.zarr", validation)
+    write_zarr(holdbacks.LABELS / f"{h2h.CONTESTS['b'].segment}_supervision_mask.zarr", supervision)
+    return (validation > 0) | (supervision > 0)
 
 
 @pytest.fixture
@@ -62,7 +69,7 @@ def labels(tmp_path, monkeypatch):
     labels = (rng.random(SHAPE) < np.where(np.arange(SHAPE[1]) < SHAPE[1] // 2, 0.3, 0.02)).astype(np.uint8)
     Path("data").mkdir()
     sources = {"src": "s3://bucket/w029.zarr/", "labels": "labels.zarr", "mask": "mask.zarr"}
-    Path("data/holdbacks.json").write_text(json.dumps({h2h.SEGMENT: sources}))
+    Path("data/holdbacks.json").write_text(json.dumps({h2h.CONTESTS["a"].segment: sources}))
     write_zarr("labels.zarr", labels)
     write_zarr("mask.zarr", np.ones(SHAPE, np.uint8))
     return labels
@@ -85,10 +92,28 @@ def preds(labels, monkeypatch):
 @pytest.fixture
 def scan(labels, monkeypatch):
     sources = json.loads(Path("data/holdbacks.json").read_text())
-    sources[h2h.SEGMENT]["src"] = "src"
+    sources[h2h.CONTESTS["a"].segment]["src"] = "src"
     Path("data/holdbacks.json").write_text(json.dumps(sources))
     write_zarr("src/2", np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None] * 32, (8, *SHAPE)))
     run_h2h(monkeypatch, "tiles")
+
+
+@pytest.fixture
+def contest_b(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rng = np.random.default_rng(0)
+    holes = np.kron((np.indices((64, 64)) % 8 < 3).all(0), np.ones((64, 64), bool))
+    labels = (rng.random(SHAPE_B) < np.where(np.arange(SHAPE_B[1]) < SHAPE_B[1] // 2, 0.3, 0.02)).astype(np.uint8)
+    labels[holes] = 1
+    Path("data").mkdir()
+    sources = {"src": "src", "labels": "labels.zarr", "mask": "mask.zarr"}
+    Path("data/holdbacks.json").write_text(json.dumps({h2h.CONTESTS["b"].segment: sources}))
+    write_zarr("labels.zarr", labels)
+    validation, supervision = np.zeros(SHAPE_B, np.uint8), np.zeros(SHAPE_B, np.uint8)
+    validation[:, : SHAPE_B[1] // 2] = 1
+    supervision[:, SHAPE_B[1] // 2 :] = 1
+    validation[holes] = supervision[holes] = 0
+    return labels, write_masks_b(validation, supervision)
 
 
 def ask(monkeypatch, answers, *flags):
@@ -113,7 +138,7 @@ def test_same_seed_picks_same_tiles_inside_mask(labels, monkeypatch):
     first = picks[0]
     assert first == picks[1]
     assert first["tiles"] != picks[2]["tiles"]
-    assert {k: first[k] for k in ("segment", "seed", "size", "shape")} == {"segment": h2h.SEGMENT, "seed": 0, "size": 256, "shape": list(SHAPE)}
+    assert {k: first[k] for k in ("segment", "seed", "size", "shape")} == {"segment": h2h.CONTESTS["a"].segment, "seed": 0, "size": 256, "shape": list(SHAPE)}
     assert len(first["tiles"]) == 40
     assert sum(t["label_share"] > 0.10 for t in first["tiles"]) == 20
     for i, (t, m, lab) in enumerate(zip(first["tiles"], windows(mask, first), windows(labels, first))):
@@ -254,3 +279,64 @@ def test_table_prints_one_row_per_arm(tmp_path, monkeypatch, capsys):
         "| a | m | 10.0 | 0.5 | 0.75 (0.70–0.80) | 0.80 (0.70–0.90) |",
         "| b | m | 10.0 | 0.5 | 0.75 (0.70–0.80) | 0.80 (0.70–0.90) |",
     ]
+
+
+def test_contest_b_picks_tiles_covered_by_union_of_masks(contest_b, monkeypatch):
+    labels, union = contest_b
+    picks = []
+    for seed in (0, 0, 1):
+        run_h2h(monkeypatch, "--contest", "b", "tiles", "--seed", str(seed))
+        picks.append(read_tiles("data/h2h_b"))
+    first = picks[0]
+    assert first == picks[1]
+    assert first["tiles"] != picks[2]["tiles"]
+    assert (first["segment"], first["shape"]) == ("pherc0814-46527", list(SHAPE_B))
+    assert len(first["tiles"]) == 60
+    assert sum(t["label_share"] > 0.10 for t in first["tiles"]) == 30
+    covers = []
+    for i, (t, m, lab) in enumerate(zip(first["tiles"], windows(union, first), windows(labels, first))):
+        assert t["y"] % 64 == t["x"] % 64 == 0
+        covers.append(m.mean())
+        assert t["label_share"] == (lab[m] > 0).mean()
+        assert all(abs(t["y"] - u["y"]) >= 256 or abs(t["x"] - u["x"]) >= 256 for u in first["tiles"][:i])
+    assert 0.75 <= min(covers) < 1
+    assert not Path("data/h2h").exists()
+
+
+def test_contest_b_too_few_tiles_refused(contest_b, monkeypatch):
+    validation = np.zeros(SHAPE_B, np.uint8)
+    validation[:1024, :1024] = 1
+    write_masks_b(validation, np.zeros(SHAPE_B, np.uint8))
+    with pytest.raises(ValueError, match=r"mask holds \d+ tiles with label_share > 0.1 and 0 at or below; 30 of each are needed"):
+        run_h2h(monkeypatch, "--contest", "b", "tiles")
+    assert not Path("data/h2h_b/tiles.json").exists()
+
+
+def test_contest_b_scores_its_own_arms_against_union(contest_b, monkeypatch, capsys):
+    labels, union = contest_b
+    run_h2h(monkeypatch, "--contest", "b", "tiles")
+    h2h.write_stage(Path("data/h2h/stray"), np.zeros((40, 256, 256)), {k: 0 for k in h2h.KEYS})
+    rng = np.random.default_rng(1)
+    probs = {arm: rng.random((60, 256, 256)).astype(np.float16) for arm in ("claude-opus-5-5", "tiny")}
+    for arm, p in probs.items():
+        h2h.write_stage(Path("data/h2h_b", arm), p, {k: 0 for k in h2h.KEYS} | {"options": {}})
+    run_h2h(monkeypatch, "--contest", "b", "score")
+    lines = json.loads(Path("results/h2h_b.json").read_text())
+    assert [line["arm"] for line in lines] == list(probs)
+    assert not Path("results/h2h.json").exists()
+    tiles = read_tiles("data/h2h_b")
+    truth = np.hstack(windows(labels, tiles)), np.hstack(windows(union, tiles))
+    for line in lines:
+        pred = np.hstack(list(np.rint(probs[line["arm"]].astype(np.float32) * 255).astype(np.uint8)))
+        expected = score.score(pred, *truth)
+        assert {k: line[k] for k in expected} == expected
+    run_h2h(monkeypatch, "--contest", "b", "score", "--table")
+    assert capsys.readouterr().out == h2h.table(lines) + "\n"
+
+
+def test_contest_b_crop_refused(contest_b, monkeypatch):
+    run_h2h(monkeypatch, "--contest", "b", "tiles")
+    with pytest.raises(SystemExit) as refused:
+        run_h2h(monkeypatch, "--contest", "b", "crop")
+    assert refused.value.code != 0
+    assert [p.name for p in Path("data/h2h_b").iterdir()] == ["tiles.json"]

@@ -9,13 +9,14 @@ from scrolllab import crop, holdbacks
 
 WINDOW = 64
 DEPTH = 16
+HELD_OUT = ("pherc0139-w016", "pherc0814-46527", "pherc1667-w029")
 
 
-def check(segments, held_out):
+def check(segments):
     if len(segments) != 2:
         raise ValueError(f"training takes two segments, got {len(segments)}: {', '.join(segments)}")
     for segment in segments:
-        if segment in held_out:
+        if segment in HELD_OUT:
             raise ValueError(f"{segment} is held out")
     if len({segment.split("-")[0] for segment in segments}) == 1:
         raise ValueError(f"{' and '.join(segments)} come from one scroll")
@@ -40,8 +41,8 @@ def slab(volume):
     return np.asarray(volume[z : z + DEPTH], dtype=np.float32) / 255
 
 
-def train(data, held_out, steps, seconds, seed, device):
-    check(list(data), held_out)
+def train(data, steps, seconds, seed, device):
+    check(list(data))
     start = time.monotonic()
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)

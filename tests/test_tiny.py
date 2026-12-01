@@ -19,7 +19,7 @@ def planted(seed):
 @pytest.fixture(scope="module")
 def predicted():
     data = {segment: (*planted(seed), np.ones(SHAPE, np.uint8)) for seed, segment in enumerate(("s1-a", "s2-b"))}
-    net, steps = tiny.train(data, ["s3-c"], steps=30, seconds=60, seed=0, device="cpu")
+    net, steps = tiny.train(data, steps=30, seconds=60, seed=0, device="cpu")
     volume, labels = planted(2)
     return net, steps, volume, labels, tiny.predict(net, volume, TILES, "cpu")
 
@@ -41,9 +41,10 @@ def test_prediction_parses_as_stage_contract(predicted, tmp_path):
         tiny.predict(net, volume[:, :, :500], TILES, "cpu")
 
 
-def test_held_out_segment_refused_before_training():
-    with pytest.raises(ValueError, match="s2-b is held out"):
-        tiny.train({"s1-a": None, "s2-b": None}, ["s2-b"], steps=1, seconds=1, seed=0, device="cpu")
+@pytest.mark.parametrize("segment", tiny.HELD_OUT)
+def test_held_out_segment_refused_before_training(segment):
+    with pytest.raises(ValueError, match=f"{segment} is held out"):
+        tiny.train({"s1-a": None, segment: None}, steps=1, seconds=1, seed=0, device="cpu")
 
 
 @pytest.mark.parametrize(
@@ -56,4 +57,4 @@ def test_held_out_segment_refused_before_training():
 )
 def test_check_refuses_pair_from_one_scroll_or_other_count(segments, match):
     with pytest.raises(ValueError, match=match):
-        tiny.check(segments, [])
+        tiny.check(segments)
