@@ -46,12 +46,12 @@ def _bytes(path):
 
 
 @app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=3600)
-def fetch(segment, source, dest, step):
+def fetch(segment, source, dest, pairs):
     if not Path(run.input_path(segment), ".zgroup").exists():
         subprocess.run(["aws", "s3", "sync", "--no-sign-request", source, dest], check=True)
         if segment != "w035":
             pool.pool(str(Path(dest).parent), segment, Path(run.input_path(segment)).parent)
-    for seed in (42, 43):
+    for seed, step in pairs:
         if not Path(run.checkpoint(seed, step)).exists():
             name = f"hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
             subprocess.run(
@@ -59,13 +59,14 @@ def fetch(segment, source, dest, step):
                 cwd=VILLA,
                 check=True,
             )
-    for path in (run.input_path(segment), run.checkpoint(42, step), run.checkpoint(43, step)):
+    for path in (run.input_path(segment), *(run.checkpoint(*pair) for pair in pairs)):
         print(f"{path}: {_bytes(path)} bytes")
     VOLUME.commit()
 
 
-def _attempt(seeds, step, batch_size, segment):
-    proc = subprocess.Popen(run.command(seeds, step, batch_size, segment), cwd=VILLA, stderr=subprocess.PIPE, text=True)
+def _attempt(pairs, batch_size, segment, tta, layers):
+    command = run.command(pairs, batch_size, segment, tta, layers)
+    proc = subprocess.Popen(command, cwd=VILLA, stderr=subprocess.PIPE, text=True)
     peak = [0]
 
     def sample():
@@ -81,36 +82,44 @@ def _attempt(seeds, step, batch_size, segment):
 
 
 @app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
-def infer(seeds, step, gpu, segment):
+def infer(pairs, gpu, segment, tta, layers):
     start = time.monotonic()
     batch_size, oom_retry = 4, False
-    code, stderr, peak = _attempt(seeds, step, batch_size, segment)
+    code, stderr, peak = _attempt(pairs, batch_size, segment, tta, layers)
     if code and "out of memory" in stderr:
         batch_size, oom_retry = 1, True
-        code, stderr, peak = _attempt(seeds, step, batch_size, segment)
+        code, stderr, peak = _attempt(pairs, batch_size, segment, tta, layers)
     if code:
-        raise subprocess.CalledProcessError(code, run.command(seeds, step, batch_size, segment), stderr=stderr)
+        raise subprocess.CalledProcessError(code, run.command(pairs, batch_size, segment, tta, layers), stderr=stderr)
     wall_seconds = time.monotonic() - start
     card = _out("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
     shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
-    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, run.output(seeds, step, segment)).split())
-    record = run.record(seeds, step, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, segment)
-    Path(run.output(seeds, step, segment)).with_suffix(".json").write_text(json.dumps(record, indent=2))
+    output = run.output(pairs, segment, tta, layers)
+    height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, output).split())
+    record = run.record(pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, segment, tta, layers)
+    Path(output).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
 
 
 @app.local_entrypoint()
-def main(seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = ""):
+def main(
+    seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = "",
+    ens: str = "", tta: bool = False, layers: str = "",
+):
     # The container's Python has neither, and it imports this module.
     import imagecodecs
     import tifffile
 
-    seeds = (42, 43) if ensemble else (seed,)
+    if ens:
+        pairs = tuple((int(s), int(t)) for s, t in (pair.split("@") for pair in ens.split(",")))
+    else:
+        pairs = ((42, step), (43, step)) if ensemble else ((seed, step),)
+    window = tuple(map(int, layers.split("-"))) if layers else None
     source, dest = run.sync(segment, src)
-    fetch.remote(segment, source, dest, step)
-    record = infer.with_options(gpu=gpu).remote(seeds, step, gpu, segment)
-    name = run.name(seeds, step, segment)
+    fetch.remote(segment, source, dest, pairs)
+    record = infer.with_options(gpu=gpu).remote(pairs, gpu, segment, tta, window)
+    name = run.name(pairs, segment, tta, window)
     out = Path("data/runs", name)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))

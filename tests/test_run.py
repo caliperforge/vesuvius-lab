@@ -6,7 +6,7 @@ from scrolllab import run
 
 
 def test_command():
-    assert run.command((42,), 20000, 4) == [
+    assert run.command(((42, 20000),), 4) == [
         "uv", "run", "--extra", "models", "--no-sync", "python", "-m", "vesuvius.ink_detection.inference.infer",
         "/vol/w035/w035_9um.zarr",
         "/vol/checkpoints/ink_9um/hybrid_3d2d-seed42/step-020000.pth",
@@ -15,8 +15,47 @@ def test_command():
     ]
 
 
+@pytest.mark.parametrize(
+    "tta, layers, name, tail",
+    [
+        (True, None, "seed42_step75000_tta", ["--tta-mirror"]),
+        (False, (4, 17), "seed42_step75000_layers4-17", ["--layer-start", "4", "--layer-end", "17"]),
+        (True, (4, 17), "seed42_step75000_tta_layers4-17", ["--tta-mirror", "--layer-start", "4", "--layer-end", "17"]),
+    ],
+)
+def test_command_options(tta, layers, name, tail):
+    command = run.command(((42, 75000),), 4, "pherc0814-46527", tta, layers)
+    assert command[10] == f"/vol/predictions/pherc0814-46527_{name}.tif"
+    assert command[-len(tail) - 6:] == ["--overlap", "0.5", "--blend-mode", "hann", "--batch-size", "4", *tail]
+
+
+def test_mixed_step_ensemble_command():
+    pairs = ((42, 20000), (42, 75000), (43, 20000), (43, 75000))
+    command = run.command(pairs, 4)
+    assert command[9:17] == [
+        run.checkpoint(42, 20000),
+        "/vol/predictions/w035_ens_42-20000_42-75000_43-20000_43-75000.tif",
+        "--ensemble-checkpoint", run.checkpoint(42, 75000),
+        "--ensemble-checkpoint", run.checkpoint(43, 20000),
+        "--ensemble-checkpoint", run.checkpoint(43, 75000),
+    ]
+
+
+@pytest.mark.parametrize(
+    "pairs, name",
+    [
+        (((42, 20000),), "w035_seed42_step20000"),
+        (((42, 20000), (43, 20000)), "w035_ensemble_step20000"),
+        (((43, 20000), (42, 20000)), "w035_ens_43-20000_42-20000"),
+        (((42, 20000), (43, 75000)), "w035_ens_42-20000_43-75000"),
+    ],
+)
+def test_name(pairs, name):
+    assert run.name(pairs) == name
+
+
 def test_ensemble_command():
-    command = run.command((42, 43), 20000, 4)
+    command = run.command(((42, 20000), (43, 20000)), 4)
     assert command == [
         "uv", "run", "--extra", "models", "--no-sync", "python", "-m", "vesuvius.ink_detection.inference.infer",
         "/vol/w035/w035_9um.zarr",
@@ -34,13 +73,13 @@ def test_segment_paths(src):
     assert run.sync("w035", "") == (run.W035, "/vol/w035/w035_9um.zarr")
     assert run.sync("pherc1667-w029", src) == ("s3://b/x.zarr/2/", "/vol/pherc1667-w029/pherc1667-w029.zarr/2")
     assert run.input_path("pherc1667-w029") == "/vol/pherc1667-w029/pherc1667-w029_9um.zarr"
-    command = run.command((42,), 75000, 4, "pherc0814-46527")
+    command = run.command(((42, 75000),), 4, "pherc0814-46527")
     assert command[8:11] == [
         "/vol/pherc0814-46527/pherc0814-46527_9um.zarr",
         "/vol/checkpoints/ink_9um/hybrid_3d2d-seed42/step-075000.pth",
         "/vol/predictions/pherc0814-46527_seed42_step75000.tif",
     ]
-    assert run.name((42, 43), 75000, "pherc0814-46527") == "pherc0814-46527_ensemble_step75000"
+    assert run.name(((42, 75000), (43, 75000)), "pherc0814-46527") == "pherc0814-46527_ensemble_step75000"
 
 
 @pytest.mark.parametrize("segment, src", [("w035", "s3://b/x.zarr/"), ("pherc1667-w029", "")])
@@ -79,11 +118,13 @@ def test_cost_refuses_unpriced_card():
 
 
 def test_record():
-    record = run.record((42, 43), 20000, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000)
+    pairs = ((42, 20000), (43, 75000))
+    record = run.record(pairs, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000, tta=True)
     assert record.keys() == {
         "villa_commit", "seeds", "checkpoint", "input", "card", "batch_size", "oom_retry", "command",
         "wall_seconds", "peak_memory_mib", "height", "width", "price_per_second", "cost_usd",
     }
     assert record["seeds"] == [42, 43]
+    assert record["checkpoint"] == run.checkpoint(42, 20000)
     assert record["cost_usd"] == run.cost("L4", 50.0)
-    assert record["command"] == run.command((42, 43), 20000, 1)
+    assert record["command"] == run.command(pairs, 1, tta=True)

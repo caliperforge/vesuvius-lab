@@ -22,20 +22,30 @@ def checkpoint(seed, step):
     return f"/vol/checkpoints/ink_9um/hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
 
 
-def name(seeds, step, segment="w035"):
-    return f"{segment}_seed{seeds[0]}_step{step}" if len(seeds) == 1 else f"{segment}_ensemble_step{step}"
+def name(pairs, segment="w035", tta=False, layers=None):
+    (seed, step), *rest = pairs
+    if not rest:
+        base = f"seed{seed}_step{step}"
+    elif pairs == ((42, step), (43, step)):
+        base = f"ensemble_step{step}"
+    else:
+        base = "ens_" + "_".join(f"{s}-{t}" for s, t in pairs)
+    window = f"_layers{layers[0]}-{layers[1]}" if layers else ""
+    return f"{segment}_{base}{'_tta' if tta else ''}{window}"
 
 
-def output(seeds, step, segment="w035"):
-    return f"/vol/predictions/{name(seeds, step, segment)}.tif"
+def output(pairs, segment="w035", tta=False, layers=None):
+    return f"/vol/predictions/{name(pairs, segment, tta, layers)}.tif"
 
 
-def command(seeds, step, batch_size, segment="w035"):
+def command(pairs, batch_size, segment="w035", tta=False, layers=None):
     return [
         "uv", "run", "--extra", "models", "--no-sync", "python", "-m", "vesuvius.ink_detection.inference.infer",
-        input_path(segment), checkpoint(seeds[0], step), output(seeds, step, segment),
-        *(arg for seed in seeds[1:] for arg in ("--ensemble-checkpoint", checkpoint(seed, step))),
+        input_path(segment), checkpoint(*pairs[0]), output(pairs, segment, tta, layers),
+        *(arg for pair in pairs[1:] for arg in ("--ensemble-checkpoint", checkpoint(*pair))),
         "--overlap", "0.5", "--blend-mode", "hann", "--batch-size", str(batch_size),
+        *(["--tta-mirror"] if tta else []),
+        *(["--layer-start", str(layers[0]), "--layer-end", str(layers[1])] if layers else []),
     ]
 
 
@@ -43,16 +53,18 @@ def cost(gpu, seconds):
     return PRICES[gpu] * seconds
 
 
-def record(seeds, step, gpu, card, batch_size, oom_retry, wall_seconds, peak_memory_mib, height, width, segment="w035"):
+def record(
+    pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak_memory_mib, height, width, segment="w035", tta=False, layers=None
+):
     return {
         "villa_commit": VILLA_COMMIT,
-        "seeds": list(seeds),
-        "checkpoint": checkpoint(seeds[0], step),
+        "seeds": [seed for seed, _ in pairs],
+        "checkpoint": checkpoint(*pairs[0]),
         "input": input_path(segment),
         "card": card,
         "batch_size": batch_size,
         "oom_retry": oom_retry,
-        "command": command(seeds, step, batch_size, segment),
+        "command": command(pairs, batch_size, segment, tta, layers),
         "wall_seconds": wall_seconds,
         "peak_memory_mib": peak_memory_mib,
         "height": height,
