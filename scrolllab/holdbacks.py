@@ -9,16 +9,21 @@ from scrolllab import board, crop, score
 
 LABELS = Path("data/labels")
 REMOTE = "ink_9um"
+MASKS = f"{REMOTE}/labels/aligned-scrollprizeorg-21slices"
 
 
 def fetch_supervision(segment):
     name = f"{segment}_supervision_mask.zarr"
-    if (LABELS / name).exists():
+    if (LABELS / name / ".zgroup").exists():
         return
-    group = f"{REMOTE}/{name}"
-    entries = [e for prefix in (group, f"{group}/0") for e in crop.list_bucket_tree(crop.BUCKET, prefix=prefix) if e.type == "file"]
-    (LABELS / name / "0").mkdir(parents=True)
-    crop.download_bucket_files(crop.BUCKET, files=[(e, str(LABELS / e.path.removeprefix(f"{REMOTE}/"))) for e in entries])
+    group = f"{MASKS}/{segment}/{name}"
+    entries = [e for e in crop.list_bucket_tree(crop.BUCKET, prefix=group, recursive=True) if e.type == "file"]
+    if not entries:
+        sys.exit(f"no supervision mask files under hf://buckets/{crop.BUCKET}/{group}")
+    files = [(e, LABELS / name / e.path.removeprefix(f"{group}/")) for e in entries]
+    for _, local in files:
+        local.parent.mkdir(parents=True, exist_ok=True)
+    crop.download_bucket_files(crop.BUCKET, files=[(e, str(local)) for e, local in files])
 
 
 def check(segment):

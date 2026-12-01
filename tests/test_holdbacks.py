@@ -33,14 +33,15 @@ def labels(tmp_path, monkeypatch):
 @pytest.fixture
 def bucket(tmp_path, monkeypatch):
     root = tmp_path / "bucket"
-    (root / holdbacks.REMOTE).mkdir(parents=True)
     downloads = []
 
-    def list_bucket_tree(bucket_id, prefix=None, **_):
+    def list_bucket_tree(bucket_id, prefix=None, recursive=False, **_):
         assert bucket_id == crop.BUCKET
+        if not (root / prefix).exists():
+            return []
         return [
-            SimpleNamespace(type="file" if p.is_file() else "directory", path=f"{prefix}/{p.name}")
-            for p in (root / prefix).iterdir()
+            SimpleNamespace(type="file" if p.is_file() else "directory", path=p.relative_to(root).as_posix())
+            for p in ((root / prefix).rglob("*") if recursive else (root / prefix).iterdir())
         ]
 
     def download_bucket_files(bucket_id, files, **_):
@@ -83,16 +84,47 @@ def test_one_shared_pixel_exits_1(labels, monkeypatch, capsys):
     ]
 
 
-def test_missing_supervision_fetched_once(labels, bucket, monkeypatch, capsys):
+def supervision_group(segment):
+    name = f"{segment}_supervision_mask.zarr"
+    return name, f"{holdbacks.MASKS}/{segment}/{name}"
+
+
+def publish(labels, bucket):
     for segment in board.HOLDBACKS:
         labels(segment, *masks())
-    group = f"{holdbacks.REMOTE}/{board.HOLDBACKS[0]}_supervision_mask.zarr"
-    shutil.move(holdbacks.LABELS / group.removeprefix(f"{holdbacks.REMOTE}/"), bucket.root / group)
+    name, group = supervision_group(board.HOLDBACKS[0])
+    (bucket.root / group).parent.mkdir(parents=True)
+    shutil.move(holdbacks.LABELS / name, bucket.root / group)
+    return name, group
+
+
+def group_files(group):
+    return [f"{group}/.zattrs", f"{group}/.zgroup", f"{group}/0/.zarray", f"{group}/0/0.0.0"]
+
+
+def test_missing_supervision_fetched_once(labels, bucket, monkeypatch, capsys):
+    _, group = publish(labels, bucket)
     assert run_check(monkeypatch, capsys) == disjoint_lines()
-    assert sorted(bucket.downloads) == [f"{group}/.zattrs", f"{group}/.zgroup", f"{group}/0/.zarray", f"{group}/0/0.0.0"]
+    assert sorted(bucket.downloads) == group_files(group)
     bucket.downloads.clear()
     assert run_check(monkeypatch, capsys) == disjoint_lines()
     assert bucket.downloads == []
+
+
+def test_empty_listing_exits_naming_prefix_and_leaves_no_folder(labels, bucket):
+    name, group = supervision_group(board.HOLDBACKS[0])
+    with pytest.raises(SystemExit) as exit_info:
+        holdbacks.fetch_supervision(board.HOLDBACKS[0])
+    assert exit_info.value.code == f"no supervision mask files under hf://buckets/scrollprize/datasets/{group}"
+    assert not (holdbacks.LABELS / name).exists()
+    assert bucket.downloads == []
+
+
+def test_group_with_only_empty_0_is_fetched_again(labels, bucket, monkeypatch, capsys):
+    name, group = publish(labels, bucket)
+    (holdbacks.LABELS / name / "0").mkdir(parents=True)
+    assert run_check(monkeypatch, capsys) == disjoint_lines()
+    assert sorted(bucket.downloads) == group_files(group)
 
 
 def test_shape_mismatch_refused(labels):
