@@ -111,8 +111,50 @@ def test_cli_prints_one_json_line(tmp_path, monkeypatch, capsys):
         "no_ink_pixels": 4,
         "balanced_accuracy": 1.0,
         "auc": 1.0,
+        "bacc_lo": 1.0,
+        "bacc_hi": 1.0,
+        "auc_lo": 1.0,
+        "auc_hi": 1.0,
+        "blocks": 1,
         "pred_sha256": hashlib.sha256((tmp_path / "pred.tif").read_bytes()).hexdigest(),
     }]
+
+
+def noisy(spread):
+    rng = np.random.default_rng(0)
+    labels = (rng.random(spread.shape) < 0.3).astype(np.uint8)
+    pred = np.clip(labels * 100.0 + 78 + rng.normal(0, 1, spread.shape) * spread, 0, 255).astype(np.uint8)
+    return pred, labels, np.ones_like(labels)
+
+
+def test_bootstrap_range_contains_point_score():
+    pred, labels, mask = noisy(np.full((1024, 1024), 60.0))
+    point, ranges = score.score(pred, labels, mask), score.bootstrap(pred, labels, mask)
+    assert ranges["bacc_lo"] <= point["balanced_accuracy"] <= ranges["bacc_hi"]
+    assert ranges["auc_lo"] <= point["auc"] <= ranges["auc_hi"]
+    assert ranges["blocks"] == 16
+
+
+def test_bootstrap_perfect_prediction_range_is_one():
+    ranges = score.bootstrap(PERFECT, LABELS, MASK)
+    assert [ranges[k] for k in ("bacc_lo", "bacc_hi", "auc_lo", "auc_hi")] == [1.0] * 4
+
+
+def test_bootstrap_same_seed_same_range():
+    pred, labels, mask = noisy(np.full((1024, 1024), 60.0))
+    assert score.bootstrap(pred, labels, mask, seed=7) == score.bootstrap(pred, labels, mask, seed=7)
+
+
+def test_block_range_wider_than_pixel_range():
+    rng = np.random.default_rng(1)
+    pred, labels, mask = noisy(np.kron(rng.uniform(10, 150, (8, 8)), np.ones((128, 128))))
+    ranges = score.bootstrap(pred, labels, mask)
+    pixel = [
+        score.score(pred.ravel()[i], labels.ravel()[i], mask.ravel()[i])["auc"]
+        for i in (rng.integers(0, pred.size, pred.size) for _ in range(20))
+    ]
+    lo, hi = np.percentile(pixel, [2.5, 97.5])
+    assert ranges["auc_hi"] - ranges["auc_lo"] > 5 * (hi - lo)
 
 
 def test_cli_scores_group_on_center_channel(tmp_path, monkeypatch, capsys):

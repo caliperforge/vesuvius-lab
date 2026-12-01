@@ -14,6 +14,8 @@ HOLDBACKS = ("pherc1667-w029", "pherc0814-46527")
 PAIR = r"\d+@\d+"
 RUN = re.compile(rf"(?:(\d+|ensemble)@(\d+)|ens\(({PAIR}(?:,{PAIR})+)\))(\+tta)?(?:\+layers=(\d+)-(\d+))?")
 FIELDS = ("segment", "run", "villa_commit", "card", "wall_seconds", "cost_usd", "balanced_accuracy", "auc")
+RANGES = ("bacc_lo", "bacc_hi", "auc_lo", "auc_hi", "blocks")
+SCORES = {"balanced_accuracy": "bacc", "auc": "auc"}
 
 
 def parse(entry):
@@ -49,9 +51,25 @@ def depth(src):
     return zarr.open_array(f"{url}/2", mode="r").shape[0] // 4
 
 
+def write(board):
+    RESULTS.parent.mkdir(parents=True, exist_ok=True)
+    RESULTS.write_text("".join(json.dumps(line) + "\n" for line in board.values()))
+
+
+def cell(line, k):
+    lo, hi = f"{SCORES.get(k)}_lo", f"{SCORES.get(k)}_hi"
+    return f"{line[k]:.2f} ({line[lo]:.2f}–{line[hi]:.2f})" if lo in line else line[k]
+
+
 def table(lines):
-    rows = ["| " + " | ".join(map(str, row)) + " |" for row in [FIELDS, *([line[k] for k in FIELDS] for line in lines)]]
+    rows = ["| " + " | ".join(map(str, row)) + " |" for row in [FIELDS, *([cell(line, k) for k in FIELDS] for line in lines)]]
     return "\n".join([rows[0], "|" + "---|" * len(FIELDS), *rows[1:]])
+
+
+def score_run(name, source):
+    pred = f"data/runs/{name}/{name}.tif"
+    scorer = [sys.executable, "-m", "scrolllab.score", "--pred", pred, "--labels", source["labels"], "--mask", source["mask"]]
+    return json.loads(subprocess.run(scorer, check=True, capture_output=True, text=True).stdout)
 
 
 def infer_and_score(segment, entry, source):
@@ -59,10 +77,8 @@ def infer_and_score(segment, entry, source):
     modal = ["uv", "run", "modal", "run", "scrolllab/modal_app.py", "--segment", segment, "--src", source["src"]]
     subprocess.run([*modal, *parse(entry)[3]], check=True)
     record = json.loads(Path("data/runs", name, "run.json").read_text())
-    pred = f"data/runs/{name}/{name}.tif"
-    scorer = [sys.executable, "-m", "scrolllab.score", "--pred", pred, "--labels", source["labels"], "--mask", source["mask"]]
-    score = json.loads(subprocess.run(scorer, check=True, capture_output=True, text=True).stdout)
-    return {"segment": segment, "run": entry} | {k: (record | score)[k] for k in FIELDS[2:]}
+    score = score_run(name, source)
+    return {"segment": segment, "run": entry} | {k: (record | score)[k] for k in FIELDS[2:] + RANGES}
 
 
 def main():
@@ -71,14 +87,15 @@ def main():
     parser.add_argument("--sources", type=Path, default=Path("data/holdbacks.json"))
     parser.add_argument("--again", action="store_true")
     parser.add_argument("--table", action="store_true")
+    parser.add_argument("--rescore", action="store_true")
     args = parser.parse_args()
     board = read()
     if args.table:
         print(table(board.values()))
         return
-    if not args.runs:
-        parser.error("--runs is required without --table")
-    entries = re.split(r",(?![^()]*\))", args.runs)
+    if not (args.runs or args.rescore):
+        parser.error("--runs is required without --table or --rescore")
+    entries = re.split(r",(?![^()]*\))", args.runs) if args.runs else []
     try:
         runs = [parse(entry) for entry in entries]
     except ValueError:
@@ -90,6 +107,12 @@ def main():
     missing = [s for s in HOLDBACKS if not {"src", "labels", "mask"} <= set(sources.get(s, ()))]
     if missing:
         parser.error(f"--sources needs src, labels and mask for {', '.join(missing)}")
+    if args.rescore:
+        for name, line in board.items():
+            score = score_run(name, sources[line["segment"]])
+            line.update({k: score[k] for k in (*SCORES, *RANGES)})
+            write(board)
+        return
     windows = sorted({layers for _, _, layers, _ in runs if layers})
     for segment in HOLDBACKS if windows else ():
         d = depth(sources[segment]["src"])
@@ -102,8 +125,7 @@ def main():
             if name in board and not args.again:
                 continue
             board[name] = infer_and_score(segment, entry, sources[segment])
-            RESULTS.parent.mkdir(parents=True, exist_ok=True)
-            RESULTS.write_text("".join(json.dumps(line) + "\n" for line in board.values()))
+            write(board)
 
 
 if __name__ == "__main__":

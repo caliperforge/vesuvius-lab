@@ -13,7 +13,7 @@ SOURCES = {
     for seg in board.HOLDBACKS
 }
 RECORD = {"villa_commit": "abc123", "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5}
-SCORE = {"balanced_accuracy": 0.75, "auc": 0.8}
+SCORE = {"balanced_accuracy": 0.75, "auc": 0.8, "bacc_lo": 0.7, "bacc_hi": 0.8, "auc_lo": 0.7, "auc_hi": 0.9, "blocks": 12}
 RUNS = ("--runs", "42@20000,ensemble@20000", "--sources", "sources.json")
 DEPTHS = {SOURCES["pherc1667-w029"]["src"]: 30, SOURCES["pherc0814-46527"]["src"]: 20}
 
@@ -58,6 +58,13 @@ def lines():
     return [json.loads(line) for line in board.RESULTS.read_text().splitlines()]
 
 
+def drop_ranges(start=0):
+    rows = lines()
+    rows[start:] = [{k: v for k, v in line.items() if k not in board.RANGES} for line in rows[start:]]
+    board.RESULTS.write_text("".join(json.dumps(line) + "\n" for line in rows))
+    return rows
+
+
 def test_fresh_board_writes_one_line_per_segment_and_run(calls, monkeypatch):
     run_board(monkeypatch, *RUNS)
     assert len(calls) == 8
@@ -94,11 +101,22 @@ def test_again_replaces_lines(calls, monkeypatch):
 
 def test_table_prints_one_row_per_line(calls, monkeypatch, capsys):
     run_board(monkeypatch, *RUNS)
+    drop_ranges(3)
     run_board(monkeypatch, "--table")
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 6
     assert out[:2] == ["| " + " | ".join(board.FIELDS) + " |", "|" + "---|" * len(board.FIELDS)]
-    assert out[2] == "| pherc1667-w029 | 42@20000 | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 | 0.8 |"
+    assert out[2] == "| pherc1667-w029 | 42@20000 | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 (0.70–0.80) | 0.80 (0.70–0.90) |"
+    assert out[5] == "| pherc0814-46527 | ensemble@20000 | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 | 0.8 |"
+
+
+def test_rescore_fills_ranges_with_scorer_calls_only(calls, monkeypatch):
+    run_board(monkeypatch, *RUNS)
+    old = drop_ranges()
+    calls.clear()
+    run_board(monkeypatch, "--rescore", "--sources", "sources.json")
+    assert [call[0] for call in calls] == [sys.executable] * 4
+    assert lines() == [line | SCORE for line in old]
 
 
 @pytest.mark.parametrize(
@@ -140,7 +158,9 @@ def test_legacy_line_is_skipped_and_tabled(seeds, entry, calls, monkeypatch, cap
     run_board(monkeypatch, "--runs", entry, "--sources", "sources.json")
     assert [call[call.index("--segment") + 1] for call in calls[::2]] == ["pherc0814-46527"]
     run_board(monkeypatch, "--table")
-    assert capsys.readouterr().out.splitlines()[2] == f"| pherc1667-w029 | {entry} | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 | 0.8 |"
+    assert capsys.readouterr().out.splitlines()[2] == (
+        f"| pherc1667-w029 | {entry} | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 (0.70–0.80) | 0.80 (0.70–0.90) |"
+    )
 
 
 def test_depth_reads_pooled_level_2(tmp_path, monkeypatch):
@@ -179,6 +199,7 @@ def test_sources_default_to_data_holdbacks_json(flags, used, calls, monkeypatch)
         ("--runs", "42@20000", "--sources", "partial.json"),
         ("--runs", "42@20000", "--sources", "nomask.json"),
         ("--sources", "sources.json"),
+        ("--rescore", "--sources", "partial.json"),
     ],
 )
 def test_bad_arguments_refused_before_any_call(flags, calls, monkeypatch):
@@ -191,8 +212,10 @@ def test_bad_arguments_refused_before_any_call(flags, calls, monkeypatch):
     assert calls == []
 
 
-@pytest.mark.parametrize("program", ["uv", sys.executable])
-def test_failed_call_leaves_board_unchanged(program, calls, monkeypatch):
+@pytest.mark.parametrize(
+    "program, flags", [("uv", RUNS), (sys.executable, RUNS), (sys.executable, ("--rescore", "--sources", "sources.json"))]
+)
+def test_failed_call_leaves_board_unchanged(program, flags, calls, monkeypatch):
     run_board(monkeypatch, "--runs", "42@20000", "--sources", "sources.json")
     before = board.RESULTS.read_text()
     fake = board.subprocess.run
@@ -204,5 +227,5 @@ def test_failed_call_leaves_board_unchanged(program, calls, monkeypatch):
 
     monkeypatch.setattr(board.subprocess, "run", failing)
     with pytest.raises(subprocess.CalledProcessError):
-        run_board(monkeypatch, *RUNS)
+        run_board(monkeypatch, *flags)
     assert board.RESULTS.read_text() == before
