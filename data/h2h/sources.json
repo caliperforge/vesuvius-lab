@@ -1,6 +1,6 @@
 {
   "pherc0139-w016": {
-    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000004-w029_2025010827/surface-volumes/",
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000004-w029_2025010827/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/",
     "labels": "data/labels/pherc0139-w016_inklabels.zarr",
     "mask": "data/labels/pherc0139-w016_validation_mask.zarr"
   }
