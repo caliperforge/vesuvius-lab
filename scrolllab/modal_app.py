@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import threading
@@ -6,8 +7,10 @@ from datetime import date
 from pathlib import Path
 
 import modal
+import torch
+import zarr
 
-from scrolllab import pool, run
+from scrolllab import pool, run, score, tiny
 
 VILLA = "/villa/vesuvius"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
@@ -28,7 +31,7 @@ IMAGE = (
         f" && git fetch -q --depth 1 origin {run.VILLA_COMMIT} && git checkout -q FETCH_HEAD"
     )
     .run_commands("cd /villa/vesuvius && uv sync --extra models")
-    .pip_install("awscli", "numpy==2.5.5", "zarr==3.4.2")
+    .pip_install("awscli", "huggingface_hub==2.4.0", "numpy==2.5.5", "tifffile", "torch==2.15.0", "zarr==3.4.2")
     .add_local_python_source("scrolllab")
 )
 VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
@@ -102,15 +105,57 @@ def infer(pairs, gpu, segment, tta, layers):
     return record
 
 
+@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
+def tiny_run(train, held_out, tiles, commit):
+    labels = Path("/vol/labels")
+    data = {}
+    for seg in train:
+        tiny.fetch_labels(seg, labels)
+        ink, channel = score.read_zarr(labels / f"{seg}_inklabels.zarr")
+        mask = score.read_zarr(labels / f"{seg}_supervision_mask.zarr", channel)[0]
+        data[seg] = (zarr.open_array(f"{run.input_path(seg)}/0", mode="r"), ink, mask)
+    start = time.monotonic()
+    net, steps = tiny.train(data, held_out, 10**9, 3000, 0, "cuda")
+    checkpoint = f"/vol/tiny/{'_'.join(train)}.pt"
+    Path(checkpoint).parent.mkdir(exist_ok=True)
+    torch.save(net.state_dict(), checkpoint)
+    volume = zarr.open_array(f"{run.input_path(tiles['segment'])}/0", mode="r")
+    probs = tiny.predict(net, volume, tiles, "cuda")
+    seconds = time.monotonic() - start
+    VOLUME.commit()
+    return probs, {
+        "model": "scrolllab tiny",
+        "checkpoint": checkpoint,
+        "commit": commit,
+        "input_hash": hashlib.sha256(b"".join(s.tobytes() for s in tiny.slabs(volume, tiles))).hexdigest(),
+        "options": {"train": list(train), "steps": steps, "window": tiny.WINDOW, "depth": tiny.DEPTH},
+        "seconds": seconds,
+        "cost": run.cost("T4", seconds),
+    }
+
+
 @app.local_entrypoint()
 def main(
     seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = "",
-    ens: str = "", tta: bool = False, layers: str = "",
+    ens: str = "", tta: bool = False, layers: str = "", train: str = "",
 ):
-    # The container's Python has neither, and it imports this module.
+    # The container's Python lacks imagecodecs, and it imports this module.
     import imagecodecs
     import tifffile
 
+    from scrolllab import h2h
+
+    if train:
+        sources = json.loads(Path("data/holdbacks.json").read_text())
+        srcs = dict(pair.split("=", 1) for pair in train.split(","))
+        tiny.check(list(srcs), list(sources))
+        tiles = json.loads(h2h.TILES.read_text())
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        for seg, s in [*srcs.items(), (h2h.SEGMENT, sources[h2h.SEGMENT]["src"])]:
+            fetch.remote(seg, *run.sync(seg, s), ())
+        probs, record = tiny_run.remote(list(srcs), list(sources), tiles, commit)
+        h2h.write_stage(h2h.H2H / "tiny", probs, record)
+        return
     if ens:
         pairs = tuple((int(s), int(t)) for s, t in (pair.split("@") for pair in ens.split(",")))
     else:

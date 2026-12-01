@@ -1,0 +1,93 @@
+import time
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from scrolllab import crop, holdbacks
+
+WINDOW = 64
+DEPTH = 16
+
+
+def check(segments, held_out):
+    if len(segments) != 2:
+        raise ValueError(f"training takes two segments, got {len(segments)}: {', '.join(segments)}")
+    for segment in segments:
+        if segment in held_out:
+            raise ValueError(f"{segment} is held out")
+    if len({segment.split("-")[0] for segment in segments}) == 1:
+        raise ValueError(f"{' and '.join(segments)} come from one scroll")
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv3d(1, 16, 3, padding=1), nn.ReLU(), nn.Conv3d(16, 16, 3, padding=1), nn.ReLU(), nn.Conv3d(16, 1, 1)
+        )
+
+    def forward(self, x):
+        return self.layers(x).mean(dim=2)[:, 0]
+
+
+def slab(volume):
+    d = volume.shape[0]
+    if d < DEPTH:
+        raise ValueError(f"volume has {d} slices, under {DEPTH}")
+    z = (d - DEPTH) // 2
+    return np.asarray(volume[z : z + DEPTH], dtype=np.float32) / 255
+
+
+def train(data, held_out, steps, seconds, seed, device):
+    check(list(data), held_out)
+    start = time.monotonic()
+    rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
+    sets = []
+    for volume, labels, mask in data.values():
+        sets.append((slab(volume), labels > 0, mask > 0, np.flatnonzero(mask > 0)))
+    net = Net().to(device)
+    optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
+    step = 0
+    while step < steps and time.monotonic() - start < seconds:
+        x, ink, inside, points = sets[rng.integers(len(sets))]
+        centre = divmod(int(points[rng.integers(len(points))]), ink.shape[1])
+        y, x0 = (min(max(c - WINDOW // 2, 0), n - WINDOW) for c, n in zip(centre, ink.shape))
+        win = np.s_[y : y + WINDOW, x0 : x0 + WINDOW]
+        inputs, target, weight = (torch.as_tensor(a, dtype=torch.float32, device=device) for a in (x[:, *win], ink[win], inside[win]))
+        loss = F.binary_cross_entropy_with_logits(net(inputs[None, None])[0], target, weight=weight)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        step += 1
+    return net, step
+
+
+def slabs(volume, tiles):
+    if list(volume.shape[1:]) != tiles["shape"]:
+        raise ValueError(f"volume has (h, w) {tuple(volume.shape[1:])}, not tiles.json's {tuple(tiles['shape'])}")
+    size = tiles["size"]
+    return [slab(volume[:, t["y"] : t["y"] + size, t["x"] : t["x"] + size]) for t in tiles["tiles"]]
+
+
+def predict(net, volume, tiles, device):
+    k = tiles["size"] // WINDOW
+    probs = []
+    with torch.inference_mode():
+        for s in slabs(volume, tiles):
+            windows = torch.as_tensor(s, device=device).reshape(DEPTH, k, WINDOW, k, WINDOW).permute(1, 3, 0, 2, 4)
+            logits = net(windows.reshape(k * k, 1, DEPTH, WINDOW, WINDOW))
+            probs.append(torch.sigmoid(logits).reshape(k, k, WINDOW, WINDOW).permute(0, 2, 1, 3).reshape(k * WINDOW, k * WINDOW))
+    return torch.stack(probs).cpu().numpy().astype(np.float16)
+
+
+def fetch_labels(segment, root):
+    for name in (f"{segment}_inklabels.zarr", f"{segment}_supervision_mask.zarr"):
+        if (root / name).exists():
+            continue
+        group = f"{holdbacks.REMOTE}/{name}"
+        entries = [e for prefix in (group, f"{group}/0") for e in crop.list_bucket_tree(crop.BUCKET, prefix=prefix) if e.type == "file"]
+        (root / name / "0").mkdir(parents=True)
+        crop.download_bucket_files(crop.BUCKET, files=[(e, str(root / e.path.removeprefix(f"{holdbacks.REMOTE}/"))) for e in entries])
