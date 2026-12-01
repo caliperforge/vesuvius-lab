@@ -1,9 +1,14 @@
 import argparse
+import base64
 import hashlib
 import json
 import re
+import subprocess
+import time
 from pathlib import Path
 
+import anthropic
+import imagecodecs
 import numpy as np
 import tifffile
 import zarr
@@ -20,6 +25,33 @@ TILES = H2H / "tiles.json"
 RESULTS = Path("results/h2h.json")
 KEYS = ("model", "checkpoint", "commit", "input_hash", "options", "seconds", "cost")
 FIELDS = ("arm", "model", "seconds", "cost", "balanced_accuracy", "auc")
+GRID = 16
+TOOL = {
+    "name": "ink_grid",
+    "description": "Report the probability of ink in each 16 x 16 pixel cell of the tile.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "grid": {
+                "type": "array",
+                "minItems": GRID,
+                "maxItems": GRID,
+                "items": {
+                    "type": "array",
+                    "minItems": GRID,
+                    "maxItems": GRID,
+                    "items": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+            },
+        },
+        "required": ["grid"],
+    },
+}
+PROMPT = (
+    "The 4 images are one 256 x 256 tile of a flattened papyrus scroll surface from a CT scan: first the mean over the"
+    " depth window, then single slices a quarter, a half and three quarters of the way through it."
+    " Give the probability of ink in each 16 x 16 pixel cell: grid[i][j] covers rows 16i-16i+15 and columns 16j-16j+15."
+)
 
 
 def read_sources(path):
@@ -56,6 +88,68 @@ def cut(array, tiles, what):
     if list(array.shape) != tiles["shape"]:
         raise ValueError(f"{what} has shape {array.shape}, not tiles.json's {tuple(tiles['shape'])}")
     return [array[t["y"] : t["y"] + SIZE, t["x"] : t["x"] + SIZE] for t in tiles["tiles"]]
+
+
+def client():
+    lines = (Path.home() / ".config/caliperforge/env").read_text().splitlines()
+    env = {k: v for k, _, v in (line.partition("=") for line in lines)}
+    return anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"])
+
+
+def render(level, tile, a, b):
+    y, x = tile["y"], tile["x"]
+    pooled = np.asarray(level[4 * a : 4 * b, y : y + SIZE, x : x + SIZE]).reshape(b - a, 4, SIZE, SIZE).mean(1)
+    views = [pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3))]
+    return [imagecodecs.png_encode(np.rint(v / np.iinfo(level.dtype).max * 255).astype(np.uint8)) for v in views]
+
+
+def read_grid(response):
+    blocks = [b for b in response.content if b.type == "tool_use" and b.name == TOOL["name"]]
+    try:
+        grid = np.asarray(blocks[0].input["grid"], dtype=float)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
+
+
+def ask_tile(api, model, pngs, usage):
+    images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
+    messages = [{"role": "user", "content": [*images, {"type": "text", "text": PROMPT}]}]
+    for _ in range(2):
+        response = api.messages.create(
+            model=model, max_tokens=4096, messages=messages, tools=[TOOL], tool_choice={"type": "tool", "name": TOOL["name"]}
+        )
+        usage[0] += response.usage.input_tokens
+        usage[1] += response.usage.output_tokens
+        grid = read_grid(response)
+        if grid is not None:
+            return grid
+    return None
+
+
+def ask(api, model, price, layers, level, tiles):
+    usage, failed, maps, digest = [0, 0], [], [], hashlib.sha256()
+    start = time.monotonic()
+    for i, tile in enumerate(tiles["tiles"]):
+        pngs = render(level, tile, *layers)
+        for png in pngs:
+            digest.update(png)
+        grid = ask_tile(api, model, pngs, usage)
+        if grid is None:
+            failed.append(i)
+            grid = np.zeros((GRID, GRID))
+        maps.append(np.repeat(np.repeat(grid, SIZE // GRID, 0), SIZE // GRID, 1))
+    seconds = time.monotonic() - start
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, check=True, capture_output=True, text=True)
+    write_stage(H2H / model, np.stack(maps), {
+        "model": model,
+        "checkpoint": model,
+        "commit": git.stdout.strip(),
+        "input_hash": digest.hexdigest(),
+        "options": {"layers": layers, "price": price, "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed},
+        "seconds": seconds,
+        "cost": (usage[0] * price[0] + usage[1] * price[1]) / 1e6,
+    })
 
 
 def write_stage(out, probs, record):
@@ -105,8 +199,11 @@ def score_arms(tiles, labels, mask, seed):
     for out in sorted(p.parent for p in H2H.glob("*/run.json")):
         probs, record = read_stage(out, len(tiles["tiles"]))
         pred = np.hstack(list(np.rint(probs.astype(np.float32) * 255).astype(np.uint8)))
-        ranges = score.bootstrap(pred, *truth, block=SIZE, n=1000, seed=seed)
-        lines.append({"arm": out.name, **{k: record[k] for k in FIELDS[1:4]}, **score.score(pred, *truth), **ranges})
+        mask = truth[1].copy()
+        for i in record["options"].get("failed", ()):
+            mask[:, i * SIZE : (i + 1) * SIZE] = 0
+        ranges = score.bootstrap(pred, truth[0], mask, block=SIZE, n=1000, seed=seed)
+        lines.append({"arm": out.name, **{k: record[k] for k in FIELDS[1:4]}, **score.score(pred, truth[0], mask), **ranges})
     return lines
 
 
@@ -124,8 +221,23 @@ def main():
     scorer = commands.add_parser("score")
     scorer.add_argument("--seed", type=int, default=0)
     scorer.add_argument("--table", action="store_true")
+    asker = commands.add_parser("ask")
+    asker.add_argument("--model", default="claude-opus-5-5")
+    asker.add_argument("--price", required=True, type=lambda s: [float(v) for v in s.split(",")], help="USD per million input,output tokens")
+    asker.add_argument("--layers", type=lambda s: [int(v) for v in s.split("-")])
     args = parser.parse_args()
-    if args.command == "crop":
+    if args.command == "ask":
+        src = json.loads(args.sources.read_text())[SEGMENT]["src"]
+        d = board.depth(src)
+        layers = args.layers or [0, d]
+        if len(args.price) != 2:
+            parser.error(f"--price takes <in>,<out>, got {args.price}")
+        if len(layers) != 2 or not layers[0] < layers[1] <= d:
+            parser.error(f"--layers {layers} needs A < B <= {d}, the depth of {SEGMENT}")
+        url = re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/")
+        level = zarr.open_array(f"{url}/2", mode="r")
+        ask(client(), args.model, args.price, layers, level, json.loads(TILES.read_text()))
+    elif args.command == "crop":
         crop(re.split(r",(?![^()]*\))", args.runs), json.loads(TILES.read_text()))
     elif args.command == "score" and args.table:
         print(table(json.loads(RESULTS.read_text())))

@@ -1,8 +1,12 @@
+import base64
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import imagecodecs
 import numpy as np
 import pytest
 import tifffile
@@ -13,6 +17,25 @@ from scrolllab import h2h, run, score
 SHAPE = (3072, 3072)
 RECORD = {"villa_commit": "abc123", "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5}
 ARM_C = {"43@75000": ("pherc1667-w029_seed43_step75000", (43,)), "ensemble@75000": ("pherc1667-w029_ensemble_step75000", (42, 43))}
+GRID = np.arange(256).reshape(16, 16) / 255
+MODEL = Path("data/h2h/claude-opus-5-5")
+
+
+def answer(*blocks):
+    return SimpleNamespace(content=list(blocks), usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
+
+
+def tool_use(grid):
+    return SimpleNamespace(type="tool_use", name="ink_grid", input={"grid": grid})
+
+
+class Stub:
+    def __init__(self, answers):
+        self.answers, self.calls, self.messages = answers, [], self
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.answers(len(self.calls) - 1)
 
 
 def write_zarr(path, a):
@@ -57,6 +80,26 @@ def preds(labels, monkeypatch):
         tifffile.imwrite(out / f"{name}.tif", preds[name])
         (out / "run.json").write_text(json.dumps(RECORD))
     return preds
+
+
+@pytest.fixture
+def scan(labels, monkeypatch):
+    sources = json.loads(Path("data/holdbacks.json").read_text())
+    sources[h2h.SEGMENT]["src"] = "src"
+    Path("data/holdbacks.json").write_text(json.dumps(sources))
+    write_zarr("src/2", np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None] * 32, (8, *SHAPE)))
+    run_h2h(monkeypatch, "tiles")
+
+
+def ask(monkeypatch, answers, *flags):
+    stub = Stub(answers)
+    monkeypatch.setattr(h2h, "client", lambda: stub)
+    run_h2h(monkeypatch, "ask", "--price", "5,25", *flags)
+    return stub.calls
+
+
+def images(call):
+    return [base64.b64decode(b["source"]["data"]) for b in call["messages"][0]["content"] if b["type"] == "image"]
 
 
 def test_same_seed_picks_same_tiles_inside_mask(labels, monkeypatch):
@@ -146,6 +189,53 @@ def test_score_range_contains_point_score(preds, labels, monkeypatch):
         assert {k: line[k] for k in ("model", "seconds", "cost")} == {"model": "villa hybrid_3d2d", "seconds": 10.0, "cost": 0.5}
         expected = score.score(np.hstack(windows(preds[line["arm"]], tiles)), *truth)
         assert {k: line[k] for k in expected} == expected
+
+
+def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
+    calls = ask(monkeypatch, lambda n: answer(tool_use(GRID.tolist())))
+    assert len(calls) == 40
+    for call in calls:
+        assert call["model"] == "claude-opus-5-5"
+        assert call["tools"] == [h2h.TOOL] and call["tool_choice"] == {"type": "tool", "name": "ink_grid"}
+        assert call["messages"][0]["content"][-1]["type"] == "text"
+        assert [imagecodecs.png_decode(png).tolist() for png in images(call)] == [np.full((256, 256), v).tolist() for v in (112, 48, 176, 176)]
+    probs, record = h2h.read_stage(MODEL, 40)
+    assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 16, 0), 16, 1).astype(np.float16), probs.shape))
+    assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
+    assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
+    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "input_tokens": 40000, "output_tokens": 8000, "failed": []}
+    assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.4)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        answer(SimpleNamespace(type="text", text=json.dumps({"grid": GRID.tolist()}))),
+        answer(tool_use(GRID[:15].tolist())),
+        answer(tool_use(np.where(GRID > 0.5, 1.5, GRID).tolist())),
+        answer(tool_use(np.where(GRID > 0.5, np.nan, GRID).tolist())),
+    ],
+)
+def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, monkeypatch):
+    calls = ask(monkeypatch, lambda n: bad if n < 3 else answer(tool_use(GRID.tolist())))
+    assert len(calls) == 42
+    assert all(len(images(call)) == 4 for call in calls)
+    probs, record = h2h.read_stage(MODEL, 40)
+    assert record["options"]["failed"] == [0]
+    assert record["options"]["input_tokens"] == 42000
+    assert not probs[0].any()
+    assert np.array_equal(probs[1], np.repeat(np.repeat(GRID, 16, 0), 16, 1).astype(np.float16))
+    run_h2h(monkeypatch, "score")
+    [line] = json.loads(Path("results/h2h.json").read_text())
+    assert line["blocks"] == 39
+
+
+@pytest.mark.parametrize("layers", ["0-3", "1-1", "0-1-2"])
+def test_ask_refuses_layers_past_depth(layers, scan, monkeypatch):
+    monkeypatch.setattr(h2h, "client", lambda: pytest.fail("a refused --layers made a client"))
+    with pytest.raises(SystemExit):
+        run_h2h(monkeypatch, "ask", "--price", "5,25", "--layers", layers)
+    assert not MODEL.exists()
 
 
 def test_table_prints_one_row_per_arm(tmp_path, monkeypatch, capsys):

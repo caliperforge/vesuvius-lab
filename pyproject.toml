@@ -5,6 +5,7 @@ description = "Crops of Vesuvius Challenge segments for ink detection"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic",
     "huggingface_hub==2.4.0",
     "imagecodecs",
     "modal==1.6.4",
