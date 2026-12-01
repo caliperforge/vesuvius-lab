@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,11 +14,16 @@ import tifffile
 import zarr
 
 from scrolllab import h2h, holdbacks, run, score
+from tests import test_holdbacks
+from tests.test_holdbacks import ATTRS, group_files
+from tests.test_score import stack, write_group
 
-SHAPE = (3072, 3072)
+bucket = test_holdbacks.bucket
+SHAPES = {"pherc1-a": (1024, 1536), "pherc2-b": (1536, 1024), "pherc3-c": (1280, 1280)}
 SHAPE_B = (4096, 4096)
+SCANS = {"pherc1-a": (8, 32, (112, 48, 176, 176)), "pherc2-b": (12, 20, (70, 30, 110, 110)), "pherc3-c": (16, 16, (56, 24, 88, 88))}
 RECORD = {"villa_commit": "abc123", "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5}
-ARM_C = {"43@75000": ("pherc1667-w029_seed43_step75000", (43,)), "ensemble@75000": ("pherc1667-w029_ensemble_step75000", (42, 43))}
+ARM_C = {"43@75000": ("seed43_step75000", (43,)), "ensemble@75000": ("ensemble_step75000", (42, 43))}
 GRID = np.arange(256).reshape(16, 16) / 255
 MODEL = Path("data/h2h/claude-opus-5-5")
 
@@ -52,8 +58,22 @@ def windows(a, tiles):
     return [a[t["y"] : t["y"] + 256, t["x"] : t["x"] + 256] for t in tiles["tiles"]]
 
 
+def cuts(arrays, tiles):
+    return [arrays[t["segment"]][t["y"] : t["y"] + 128, t["x"] : t["x"] + 128] for t in tiles["tiles"]]
+
+
 def read_tiles(out="data/h2h"):
     return json.loads(Path(out, "tiles.json").read_text())
+
+
+def masks():
+    rows = {s: np.arange(shape[0]) % 256 for s, shape in SHAPES.items()}
+    return {s: np.broadcast_to(((rows[s] < 44) | (rows[s] >= 84))[:, None], shape).astype(np.uint8) for s, shape in SHAPES.items()}
+
+
+def tif(segment, entry):
+    name = f"{segment}_{ARM_C[entry][0]}"
+    return Path("data/runs", name, f"{name}.tif")
 
 
 def write_masks_b(validation, supervision):
@@ -66,12 +86,16 @@ def write_masks_b(validation, supervision):
 def labels(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     rng = np.random.default_rng(0)
-    labels = (rng.random(SHAPE) < np.where(np.arange(SHAPE[1]) < SHAPE[1] // 2, 0.3, 0.02)).astype(np.uint8)
-    Path("data").mkdir()
-    sources = {"src": "s3://bucket/w029.zarr/", "labels": "labels.zarr", "mask": "mask.zarr"}
-    Path("data/holdbacks.json").write_text(json.dumps({h2h.CONTESTS["a"].segment: sources}))
-    write_zarr("labels.zarr", labels)
-    write_zarr("mask.zarr", np.ones(SHAPE, np.uint8))
+    Path("data/h2h").mkdir(parents=True)
+    labels, sources = {}, {}
+    for segment, shape in SHAPES.items():
+        labels[segment] = (rng.random(shape) < np.where(np.arange(shape[1]) < shape[1] // 2, 0.3, 0.02)).astype(np.uint8)
+        sources[segment] = {"src": "s3://bucket/scan.zarr/", "labels": f"{segment}_inklabels.zarr", "mask": f"{segment}_validation_mask.zarr"}
+        write_zarr(sources[segment]["labels"], labels[segment])
+        write_zarr(sources[segment]["mask"], masks()[segment])
+    *held, extra = SHAPES
+    Path("data/holdbacks.json").write_text(json.dumps({s: sources[s] for s in held}))
+    Path("data/h2h/sources.json").write_text(json.dumps({extra: sources[extra]}))
     return labels
 
 
@@ -79,22 +103,25 @@ def labels(tmp_path, monkeypatch):
 def preds(labels, monkeypatch):
     run_h2h(monkeypatch, "tiles")
     rng = np.random.default_rng(1)
-    preds = {}
-    for name, _ in ARM_C.values():
-        out = Path("data/runs", name)
-        out.mkdir(parents=True)
-        preds[name] = (labels * 100 + rng.integers(0, 156, SHAPE)).astype(np.uint8)
-        tifffile.imwrite(out / f"{name}.tif", preds[name])
-        (out / "run.json").write_text(json.dumps(RECORD))
+    preds = {entry: {} for entry in ARM_C}
+    for entry in ARM_C:
+        for segment, lab in labels.items():
+            tif(segment, entry).parent.mkdir(parents=True)
+            preds[entry][segment] = (lab * 100 + rng.integers(0, 156, lab.shape)).astype(np.uint8)
+            tifffile.imwrite(tif(segment, entry), preds[entry][segment])
+            (tif(segment, entry).parent / "run.json").write_text(json.dumps(RECORD))
     return preds
 
 
 @pytest.fixture
 def scan(labels, monkeypatch):
-    sources = json.loads(Path("data/holdbacks.json").read_text())
-    sources[h2h.CONTESTS["a"].segment]["src"] = "src"
-    Path("data/holdbacks.json").write_text(json.dumps(sources))
-    write_zarr("src/2", np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None] * 32, (8, *SHAPE)))
+    for path in ("data/holdbacks.json", "data/h2h/sources.json"):
+        sources = json.loads(Path(path).read_text())
+        for segment in sources:
+            slices, step, _ = SCANS[segment]
+            sources[segment]["src"] = f"{segment}_src"
+            write_zarr(f"{segment}_src/2", np.broadcast_to((np.arange(slices) * step).astype(np.uint8)[:, None, None], (slices, *SHAPES[segment])))
+        Path(path).write_text(json.dumps(sources))
     run_h2h(monkeypatch, "tiles")
 
 
@@ -128,9 +155,6 @@ def images(call):
 
 
 def test_same_seed_picks_same_tiles_inside_mask(labels, monkeypatch):
-    mask = np.ones(SHAPE, np.uint8)
-    mask[1000:1100] = 0
-    write_zarr("mask.zarr", mask)
     picks = []
     for seed in (0, 0, 1):
         run_h2h(monkeypatch, "tiles", "--seed", str(seed))
@@ -138,45 +162,60 @@ def test_same_seed_picks_same_tiles_inside_mask(labels, monkeypatch):
     first = picks[0]
     assert first == picks[1]
     assert first["tiles"] != picks[2]["tiles"]
-    assert {k: first[k] for k in ("segment", "seed", "size", "shape")} == {"segment": h2h.CONTESTS["a"].segment, "seed": 0, "size": 256, "shape": list(SHAPE)}
+    assert {**first, "tiles": None} == {"seed": 0, "size": 128, "shapes": {s: list(shape) for s, shape in SHAPES.items()}, "tiles": None}
     assert len(first["tiles"]) == 40
     assert sum(t["label_share"] > 0.10 for t in first["tiles"]) == 20
-    for i, (t, m, lab) in enumerate(zip(first["tiles"], windows(mask, first), windows(labels, first))):
+    assert {t["segment"] for t in first["tiles"]} == set(SHAPES)
+    covers = []
+    for i, (t, m, lab) in enumerate(zip(first["tiles"], cuts(masks(), first), cuts(labels, first))):
+        assert set(t) == {"segment", "y", "x", "label_share"}
         assert t["y"] % 64 == t["x"] % 64 == 0
-        assert m.shape == (256, 256) and m.all()
-        assert t["label_share"] == (lab > 0).mean()
-        assert all(abs(t["y"] - u["y"]) >= 256 or abs(t["x"] - u["x"]) >= 256 for u in first["tiles"][:i])
+        covers.append(m.mean())
+        assert t["label_share"] == (lab[m > 0] > 0).mean()
+        assert all(t["segment"] != u["segment"] or abs(t["y"] - u["y"]) >= 128 or abs(t["x"] - u["x"]) >= 128 for u in first["tiles"][:i])
+    assert 0.75 <= min(covers) < 1
 
 
 def test_too_small_mask_refused(labels, monkeypatch):
-    mask = np.zeros(SHAPE, np.uint8)
-    mask[:1024, :1024] = 1
-    write_zarr("mask.zarr", mask)
-    with pytest.raises(ValueError, match=r"mask holds \d+ tiles with label_share > 0.1 and 0 at or below"):
+    first, *rest = SHAPES
+    for segment in rest:
+        write_zarr(f"{segment}_validation_mask.zarr", np.zeros(SHAPES[segment], np.uint8))
+    mask = np.zeros(SHAPES[first], np.uint8)
+    for y, x in np.argwhere(np.ones((4, 6), bool)) * 256:
+        mask[y : y + 128, x : x + 128] = 1
+    mask[768:896, 1280:1408] = 0
+    write_zarr(f"{first}_validation_mask.zarr", mask)
+    with pytest.raises(ValueError, match=r"^masks hold 12 tiles with label_share > 0.1 and 11 at or below; 12 of each are needed$"):
         run_h2h(monkeypatch, "tiles")
     assert not Path("data/h2h/tiles.json").exists()
+    mask[768:896, 1280:1408] = 1
+    write_zarr(f"{first}_validation_mask.zarr", mask)
+    run_h2h(monkeypatch, "tiles")
+    tiles = read_tiles()["tiles"]
+    assert len(tiles) == 24
+    assert sum(t["label_share"] > 0.10 for t in tiles) == 12
 
 
 def test_arm_c_output_parses_as_stage_contract(preds, monkeypatch):
-    name = ARM_C["ensemble@75000"][0]
-    tifffile.imwrite(Path("data/runs", name, f"{name}.tif"), np.zeros((3072, 3000), np.uint8))
-    with pytest.raises(ValueError, match=r"has shape \(3072, 3000\), not tiles.json's \(3072, 3072\)"):
+    first = next(iter(SHAPES))
+    tifffile.imwrite(tif(first, "ensemble@75000"), np.zeros((1024, 1500), np.uint8))
+    with pytest.raises(ValueError, match=rf"^{re.escape(str(tif(first, 'ensemble@75000')))} has shape \(1024, 1500\), not tiles.json's \(1024, 1536\)$"):
         run_h2h(monkeypatch, "crop")
-    assert not Path("data/h2h", ARM_C["43@75000"][0]).exists()
-    tifffile.imwrite(Path("data/runs", name, f"{name}.tif"), preds[name])
+    assert not any(Path("data/h2h", f"villa_{name}").exists() for name, _ in ARM_C.values())
+    tifffile.imwrite(tif(first, "ensemble@75000"), preds["ensemble@75000"][first])
     run_h2h(monkeypatch, "crop")
     tiles = read_tiles()
     for entry, (name, seeds) in ARM_C.items():
-        probs, record = h2h.read_stage(Path("data/h2h", name), 40)
-        assert np.array_equal(np.rint(probs.astype(np.float32) * 255), np.stack(windows(preds[name], tiles)))
+        probs, record = h2h.read_stage(Path("data/h2h", f"villa_{name}"), 40, 128)
+        assert np.array_equal(np.rint(probs.astype(np.float32) * 255), np.stack(cuts(preds[entry], tiles)))
         assert record == {
             "model": "villa hybrid_3d2d",
             "checkpoint": [run.checkpoint(seed, 75000) for seed in seeds],
             "commit": "abc123",
-            "input_hash": hashlib.sha256(Path("data/runs", name, f"{name}.tif").read_bytes()).hexdigest(),
+            "input_hash": hashlib.sha256(b"".join(tif(s, entry).read_bytes() for s in sorted(SHAPES))).hexdigest(),
             "options": {"run": entry},
-            "seconds": 10.0,
-            "cost": 0.5,
+            "seconds": 30.0,
+            "cost": 1.5,
         }
 
 
@@ -185,47 +224,57 @@ def test_arm_c_output_parses_as_stage_contract(preds, monkeypatch):
     [
         (40, 0.5, "float16", "cost", "lacks cost"),
         (40, 0.5, "float32", None, "is float32, not float16"),
-        (39, 0.5, "float16", None, r"has shape \(39, 256, 256\), not \(40, 256, 256\)"),
+        (39, 0.5, "float16", None, r"has shape \(39, 128, 128\), not \(40, 128, 128\)"),
         (40, 1.5, "float16", None, r"outside \[0, 1\]"),
         (40, -0.5, "float16", None, r"outside \[0, 1\]"),
         (40, np.nan, "float16", None, r"outside \[0, 1\]"),
     ],
 )
 def test_contract_reader_refuses_bad_map_or_record(n, value, dtype, drop, match, tmp_path):
-    write_zarr(tmp_path / "map.zarr", np.full((n, 256, 256), value, dtype))
+    write_zarr(tmp_path / "map.zarr", np.full((n, 128, 128), value, dtype))
     (tmp_path / "run.json").write_text(json.dumps({k: 0 for k in h2h.KEYS if k != drop}))
     with pytest.raises(ValueError, match=match):
-        h2h.read_stage(tmp_path, 40)
+        h2h.read_stage(tmp_path, 40, 128)
 
 
 def test_score_range_contains_point_score(preds, labels, monkeypatch):
     run_h2h(monkeypatch, "crop")
     run_h2h(monkeypatch, "score")
     lines = json.loads(Path("results/h2h.json").read_text())
+    tiles = read_tiles()
+    unmasked = np.stack(cuts(masks(), tiles)) == 0
+    assert unmasked.any()
+    for name, _ in ARM_C.values():
+        probs, record = h2h.read_stage(Path("data/h2h", f"villa_{name}"), 40, 128)
+        h2h.write_stage(Path("data/h2h", f"villa_{name}"), np.where(unmasked, 1 - probs, probs), record)
     run_h2h(monkeypatch, "score")
     assert json.loads(Path("results/h2h.json").read_text()) == lines
-    assert [line["arm"] for line in lines] == sorted(name for name, _ in ARM_C.values())
-    tiles = read_tiles()
-    truth = np.hstack(windows(labels, tiles)), np.ones((256, 40 * 256), np.uint8)
+    arms = {f"villa_{name}": entry for entry, (name, _) in ARM_C.items()}
+    assert [line["arm"] for line in lines] == sorted(arms)
+    truth = np.hstack(cuts(labels, tiles)), np.hstack(cuts(masks(), tiles))
     for line in lines:
         assert line["auc_lo"] <= line["auc"] <= line["auc_hi"]
         assert line["bacc_lo"] <= line["balanced_accuracy"] <= line["bacc_hi"]
         assert line["blocks"] == 40
-        assert {k: line[k] for k in ("model", "seconds", "cost")} == {"model": "villa hybrid_3d2d", "seconds": 10.0, "cost": 0.5}
-        expected = score.score(np.hstack(windows(preds[line["arm"]], tiles)), *truth)
+        assert {k: line[k] for k in ("model", "seconds", "cost")} == {"model": "villa hybrid_3d2d", "seconds": 30.0, "cost": 1.5}
+        expected = score.score(np.hstack(cuts(preds[arms[line["arm"]]], tiles)), *truth)
         assert {k: line[k] for k in expected} == expected
 
 
 def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     calls = ask(monkeypatch, lambda n: answer(tool_use(GRID.tolist())))
     assert len(calls) == 40
-    for call in calls:
+    for call, tile in zip(calls, read_tiles()["tiles"]):
         assert call["model"] == "claude-opus-5-5"
-        assert call["tools"] == [h2h.TOOL] and call["tool_choice"] == {"type": "tool", "name": "ink_grid"}
-        assert call["messages"][0]["content"][-1]["type"] == "text"
-        assert [imagecodecs.png_decode(png).tolist() for png in images(call)] == [np.full((256, 256), v).tolist() for v in (112, 48, 176, 176)]
-    probs, record = h2h.read_stage(MODEL, 40)
-    assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 16, 0), 16, 1).astype(np.float16), probs.shape))
+        assert call["tools"] == [h2h.TOOL | {"description": "Report the probability of ink in each 8 x 8 pixel cell of the tile."}]
+        assert call["tool_choice"] == {"type": "tool", "name": "ink_grid"}
+        text = call["messages"][0]["content"][-1]
+        assert text["type"] == "text"
+        assert "one 128 x 128 tile" in text["text"] and "grid[i][j] covers rows 8i-8i+7 and columns 8j-8j+7." in text["text"]
+        views = SCANS[tile["segment"]][2]
+        assert [imagecodecs.png_decode(png).tolist() for png in images(call)] == [np.full((128, 128), v).tolist() for v in views]
+    probs, record = h2h.read_stage(MODEL, 40, 128)
+    assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 8, 0), 8, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
     assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "input_tokens": 40000, "output_tokens": 8000, "failed": []}
@@ -245,11 +294,11 @@ def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, mo
     calls = ask(monkeypatch, lambda n: bad if n < 3 else answer(tool_use(GRID.tolist())))
     assert len(calls) == 42
     assert all(len(images(call)) == 4 for call in calls)
-    probs, record = h2h.read_stage(MODEL, 40)
+    probs, record = h2h.read_stage(MODEL, 40, 128)
     assert record["options"]["failed"] == [0]
     assert record["options"]["input_tokens"] == 42000
     assert not probs[0].any()
-    assert np.array_equal(probs[1], np.repeat(np.repeat(GRID, 16, 0), 16, 1).astype(np.float16))
+    assert np.array_equal(probs[1], np.repeat(np.repeat(GRID, 8, 0), 8, 1).astype(np.float16))
     run_h2h(monkeypatch, "score")
     [line] = json.loads(Path("results/h2h.json").read_text())
     assert line["blocks"] == 39
@@ -261,6 +310,25 @@ def test_ask_refuses_layers_past_depth(layers, scan, monkeypatch):
     with pytest.raises(SystemExit):
         run_h2h(monkeypatch, "ask", "--price", "5,25", "--layers", layers)
     assert not MODEL.exists()
+
+
+def test_missing_labels_and_mask_fetched_once(labels, bucket, monkeypatch):
+    run_h2h(monkeypatch, "tiles")
+    picked = read_tiles()
+    segment = next(iter(SHAPES))
+    published = []
+    for local in (Path(f"{segment}_inklabels.zarr"), Path(f"{segment}_validation_mask.zarr")):
+        group = f"{holdbacks.MASKS}/{segment}/{local.name}"
+        (bucket.root / group).parent.mkdir(parents=True, exist_ok=True)
+        write_group(bucket.root / group, stack(score.read_zarr(local)[0]), ATTRS)
+        shutil.rmtree(local)
+        published += group_files(group)
+    run_h2h(monkeypatch, "tiles")
+    assert read_tiles() == picked
+    assert sorted(bucket.downloads) == sorted(published)
+    bucket.downloads.clear()
+    run_h2h(monkeypatch, "tiles")
+    assert bucket.downloads == []
 
 
 def test_table_prints_one_row_per_arm(tmp_path, monkeypatch, capsys):

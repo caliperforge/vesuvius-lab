@@ -15,22 +15,25 @@ import tifffile
 import zarr
 
 from scrolllab import board, holdbacks, run, score
+from scrolllab import crop as hf
 
 
 class Contest(NamedTuple):
-    segment: str
+    segment: str | None
     out: Path
     results: Path
     per_group: int
     cover: float
     union: bool
+    size: int
+    min_group: int
+    sources: tuple[Path, ...]
 
 
 CONTESTS = {
-    "a": Contest("pherc1667-w029", Path("data/h2h"), Path("results/h2h.json"), 20, 1.0, False),
-    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True),
+    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 20, 0.75, False, 128, 12, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
+    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 256, 30, (Path("data/holdbacks.json"),)),
 }
-SIZE = 256
 STRIDE = 64
 SPLIT = 0.10
 KEYS = ("model", "checkpoint", "commit", "input_hash", "options", "seconds", "cost")
@@ -38,7 +41,7 @@ FIELDS = ("arm", "model", "seconds", "cost", "balanced_accuracy", "auc")
 GRID = 16
 TOOL = {
     "name": "ink_grid",
-    "description": "Report the probability of ink in each 16 x 16 pixel cell of the tile.",
+    "description": "Report the probability of ink in each {cell} x {cell} pixel cell of the tile.",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -58,51 +61,103 @@ TOOL = {
     },
 }
 PROMPT = (
-    "The 4 images are one 256 x 256 tile of a flattened papyrus scroll surface from a CT scan: first the mean over the"
+    "The 4 images are one {size} x {size} tile of a flattened papyrus scroll surface from a CT scan: first the mean over the"
     " depth window, then single slices a quarter, a half and three quarters of the way through it."
-    " Give the probability of ink in each 16 x 16 pixel cell: grid[i][j] covers rows 16i-16i+15 and columns 16j-16j+15."
+    " Give the probability of ink in each {cell} x {cell} pixel cell: grid[i][j] covers rows {cell}i-{cell}i+{last} and columns {cell}j-{cell}j+{last}."
 )
 
 
-def read_sources(path, c):
-    src = json.loads(path.read_text())[c.segment]
-    labels, channel = score.read_zarr(Path(src["labels"]))
-    mask = score.read_zarr(Path(src["mask"]), channel)[0]
-    score.check_shapes(labels=labels, mask=mask)
-    if c.union:
-        supervision = score.read_zarr(holdbacks.LABELS / f"{c.segment}_supervision_mask.zarr", channel)[0]
-        score.check_shapes(labels=labels, supervision=supervision)
-        mask = (mask > 0) | (supervision > 0)
-    return labels, mask
+def merge(paths):
+    return {segment: src for path in paths for segment, src in json.loads(path.read_text()).items()}
 
 
-def pick(labels, mask, seed, per_group, cover):
+def fetch(segment, path):
+    if path.exists():
+        return
+    group = f"{holdbacks.MASKS}/{segment}/{path.name}"
+    entries = [e for prefix in (group, f"{group}/0") for e in hf.list_bucket_tree(hf.BUCKET, prefix=prefix) if e.type == "file"]
+    (path / "0").mkdir(parents=True)
+    hf.download_bucket_files(hf.BUCKET, files=[(e, str(path / e.path.removeprefix(f"{group}/"))) for e in entries])
+
+
+def read_sources(paths, c):
+    sources, arrays = merge(paths), {}
+    for segment in sorted(sources) if c.segment is None else [c.segment]:
+        labels_path, mask_path = Path(sources[segment]["labels"]), Path(sources[segment]["mask"])
+        fetch(segment, labels_path)
+        fetch(segment, mask_path)
+        labels, channel = score.read_zarr(labels_path)
+        mask = score.read_zarr(mask_path, channel)[0]
+        score.check_shapes(labels=labels, mask=mask)
+        if c.union:
+            supervision = score.read_zarr(holdbacks.LABELS / f"{segment}_supervision_mask.zarr", channel)[0]
+            score.check_shapes(labels=labels, supervision=supervision)
+            mask = (mask > 0) | (supervision > 0)
+        arrays[segment] = labels, mask
+    return arrays
+
+
+def candidates(mask, c):
     h, w = (d // STRIDE for d in mask.shape)
     cells = (mask[: h * STRIDE, : w * STRIDE] > 0).reshape(h, STRIDE, w, STRIDE).sum(axis=(1, 3))
     s = np.pad(cells.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
-    k = SIZE // STRIDE
-    covered = s[k:, k:] - s[:-k, k:] - s[k:, :-k] + s[:-k, :-k] >= cover * SIZE * SIZE
+    k = c.size // STRIDE
+    covered = s[k:, k:] - s[:-k, k:] - s[k:, :-k] + s[:-k, :-k] >= c.cover * c.size * c.size
+    return np.argwhere(covered) * STRIDE
+
+
+def pick(sources, seed, c):
+    found = [(segment, y, x) for segment, (_, mask) in sources.items() for y, x in candidates(mask, c)]
     tiles, counts = [], [0, 0]
-    for y, x in np.random.default_rng(seed).permutation(np.argwhere(covered) * STRIDE):
-        if any(abs(y - t["y"]) < SIZE and abs(x - t["x"]) < SIZE for t in tiles):
+    for i in np.random.default_rng(seed).permutation(len(found)):
+        segment, y, x = found[i]
+        if any(t["segment"] == segment and abs(y - t["y"]) < c.size and abs(x - t["x"]) < c.size for t in tiles):
             continue
-        window = np.s_[y : y + SIZE, x : x + SIZE]
+        labels, mask = sources[segment]
+        window = np.s_[y : y + c.size, x : x + c.size]
         share = float((labels[window][mask[window] > 0] > 0).mean())
-        if counts[share > SPLIT] == per_group:
+        if counts[share > SPLIT] == c.per_group:
             continue
         counts[share > SPLIT] += 1
-        tiles.append({"x": int(x), "y": int(y), "label_share": share})
-        if counts == [per_group, per_group]:
-            return tiles
-    raise ValueError(
-        f"mask holds {counts[1]} tiles with label_share > {SPLIT} and {counts[0]} at or below; {per_group} of each are needed"
-    )
+        tiles.append({"segment": segment, "y": int(y), "x": int(x), "label_share": share})
+        if counts == [c.per_group, c.per_group]:
+            break
+    if min(counts) < c.min_group:
+        hold = "mask holds" if len(sources) == 1 else "masks hold"
+        raise ValueError(
+            f"{hold} {counts[1]} tiles with label_share > {SPLIT} and {counts[0]} at or below; {c.min_group} of each are needed"
+        )
+    return tiles
 
 
-def cut(array, tiles, what):
-    if list(array.shape) != tiles["shape"]:
-        raise ValueError(f"{what} has shape {array.shape}, not tiles.json's {tuple(tiles['shape'])}")
-    return [array[t["y"] : t["y"] + SIZE, t["x"] : t["x"] + SIZE] for t in tiles["tiles"]]
+def write_tiles(c, seed, shapes, tiles):
+    c.out.mkdir(parents=True, exist_ok=True)
+    # b keeps its one-segment tiles.json, which tiny.slabs and modal_app --train read.
+    if c.segment:
+        tiles = [{k: t[k] for k in ("x", "y", "label_share")} for t in tiles]
+        record = {"segment": c.segment, "seed": seed, "size": c.size, "shape": shapes[c.segment], "tiles": tiles}
+    else:
+        record = {"seed": seed, "size": c.size, "shapes": shapes, "tiles": tiles}
+    (c.out / "tiles.json").write_text(json.dumps(record))
+
+
+def read_tiles(c):
+    tiles = json.loads((c.out / "tiles.json").read_text())
+    if c.segment:
+        tiles |= {"shapes": {c.segment: tiles["shape"]}, "tiles": [{"segment": c.segment, **t} for t in tiles["tiles"]]}
+    return tiles
+
+
+def segments(tiles):
+    return sorted({t["segment"] for t in tiles["tiles"]})
+
+
+def cut(arrays, tiles, what):
+    for segment in segments(tiles):
+        if list(arrays[segment].shape) != tiles["shapes"][segment]:
+            raise ValueError(f"{what[segment]} has shape {arrays[segment].shape}, not tiles.json's {tuple(tiles['shapes'][segment])}")
+    size = tiles["size"]
+    return [arrays[t["segment"]][t["y"] : t["y"] + size, t["x"] : t["x"] + size] for t in tiles["tiles"]]
 
 
 def client():
@@ -111,9 +166,9 @@ def client():
     return anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"])
 
 
-def render(level, tile, a, b):
+def render(level, tile, a, b, size):
     y, x = tile["y"], tile["x"]
-    pooled = np.asarray(level[4 * a : 4 * b, y : y + SIZE, x : x + SIZE]).reshape(b - a, 4, SIZE, SIZE).mean(1)
+    pooled = np.asarray(level[4 * a : 4 * b, y : y + size, x : x + size]).reshape(b - a, 4, size, size).mean(1)
     views = [pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3))]
     return [imagecodecs.png_encode(np.rint(v / np.iinfo(level.dtype).max * 255).astype(np.uint8)) for v in views]
 
@@ -127,12 +182,14 @@ def read_grid(response):
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
 
 
-def ask_tile(api, model, pngs, usage):
+def ask_tile(api, model, pngs, usage, size):
+    cell = size // GRID
+    tool = TOOL | {"description": TOOL["description"].format(cell=cell)}
     images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
-    messages = [{"role": "user", "content": [*images, {"type": "text", "text": PROMPT}]}]
+    messages = [{"role": "user", "content": [*images, {"type": "text", "text": PROMPT.format(size=size, cell=cell, last=cell - 1)}]}]
     for _ in range(2):
         response = api.messages.create(
-            model=model, max_tokens=4096, messages=messages, tools=[TOOL], tool_choice={"type": "tool", "name": TOOL["name"]}
+            model=model, max_tokens=4096, messages=messages, tools=[tool], tool_choice={"type": "tool", "name": TOOL["name"]}
         )
         usage[0] += response.usage.input_tokens
         usage[1] += response.usage.output_tokens
@@ -142,18 +199,18 @@ def ask_tile(api, model, pngs, usage):
     return None
 
 
-def ask(api, model, price, layers, level, tiles, c):
+def ask(api, model, price, layers, levels, tiles, c):
     usage, failed, maps, digest = [0, 0], [], [], hashlib.sha256()
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
-        pngs = render(level, tile, *layers)
+        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(api, model, pngs, usage)
+        grid = ask_tile(api, model, pngs, usage, c.size)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))
-        maps.append(np.repeat(np.repeat(grid, SIZE // GRID, 0), SIZE // GRID, 1))
+        maps.append(np.repeat(np.repeat(grid, c.size // GRID, 0), c.size // GRID, 1))
     seconds = time.monotonic() - start
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, check=True, capture_output=True, text=True)
     write_stage(c.out / model, np.stack(maps), {
@@ -170,13 +227,13 @@ def ask(api, model, price, layers, level, tiles, c):
 def write_stage(out, probs, record):
     out.mkdir(parents=True, exist_ok=True)
     array = zarr.create_array(
-        str(out / "map.zarr"), shape=probs.shape, chunks=(1, SIZE, SIZE), dtype="float16", zarr_format=2, overwrite=True
+        str(out / "map.zarr"), shape=probs.shape, chunks=(1, *probs.shape[1:]), dtype="float16", zarr_format=2, overwrite=True
     )
     array[:] = probs
     (out / "run.json").write_text(json.dumps({k: record[k] for k in KEYS}))
 
 
-def read_stage(out, n_tiles):
+def read_stage(out, n_tiles, size=256):
     record = json.loads((out / "run.json").read_text())
     missing = [k for k in KEYS if k not in record]
     if missing:
@@ -184,40 +241,45 @@ def read_stage(out, n_tiles):
     probs = np.asarray(zarr.open_array(str(out / "map.zarr"), mode="r")[:])
     if probs.dtype != np.float16:
         raise ValueError(f"{out}/map.zarr is {probs.dtype}, not float16")
-    if probs.shape != (n_tiles, SIZE, SIZE):
-        raise ValueError(f"{out}/map.zarr has shape {probs.shape}, not {(n_tiles, SIZE, SIZE)}")
+    if probs.shape != (n_tiles, size, size):
+        raise ValueError(f"{out}/map.zarr has shape {probs.shape}, not {(n_tiles, size, size)}")
     if not ((probs >= 0) & (probs <= 1)).all():
         raise ValueError(f"{out}/map.zarr holds values outside [0, 1]")
     return probs, record
 
 
 def crop(entries, tiles, c):
-    names = {entry: board.key(c.segment, entry) for entry in entries}
-    tifs = {entry: Path("data/runs", name, f"{name}.tif") for entry, name in names.items()}
-    crops = {entry: cut(tifffile.imread(tif), tiles, tif) for entry, tif in tifs.items()}
-    for entry, name in names.items():
-        record = json.loads(Path("data/runs", name, "run.json").read_text())
-        write_stage(c.out / name, np.stack(crops[entry]) / 255, {
+    tifs = {}
+    for entry in entries:
+        names = {segment: board.key(segment, entry) for segment in segments(tiles)}
+        tifs[entry] = {segment: Path("data/runs", name, f"{name}.tif") for segment, name in names.items()}
+    crops = {entry: cut({s: tifffile.imread(tif) for s, tif in paths.items()}, tiles, paths) for entry, paths in tifs.items()}
+    for entry, paths in tifs.items():
+        records = [json.loads((tif.parent / "run.json").read_text()) for tif in paths.values()]
+        write_stage(c.out / board.key("villa", entry), np.stack(crops[entry]) / 255, {
             "model": "villa hybrid_3d2d",
             "checkpoint": [run.checkpoint(*p) for p in board.parse(entry)[0]],
-            "commit": record["villa_commit"],
-            "input_hash": hashlib.sha256(tifs[entry].read_bytes()).hexdigest(),
+            "commit": records[0]["villa_commit"],
+            "input_hash": hashlib.sha256(b"".join(tif.read_bytes() for tif in paths.values())).hexdigest(),
             "options": {"run": entry},
-            "seconds": record["wall_seconds"],
-            "cost": record["cost_usd"],
+            "seconds": sum(r["wall_seconds"] for r in records),
+            "cost": sum(r["cost_usd"] for r in records),
         })
 
 
-def score_arms(tiles, labels, mask, seed, c):
-    truth = [np.hstack(cut(a, tiles, what)) for a, what in ((labels, "labels"), (mask, "mask"))]
+def score_arms(tiles, sources, seed, c):
+    truth = [
+        np.hstack(cut({s: arrays[i] for s, arrays in sources.items()}, tiles, {s: f"{s} {what}" for s in sources}))
+        for i, what in enumerate(("labels", "mask"))
+    ]
     lines = []
     for out in sorted(p.parent for p in c.out.glob("*/run.json")):
-        probs, record = read_stage(out, len(tiles["tiles"]))
+        probs, record = read_stage(out, len(tiles["tiles"]), c.size)
         pred = np.hstack(list(np.rint(probs.astype(np.float32) * 255).astype(np.uint8)))
         mask = truth[1].copy()
         for i in record["options"].get("failed", ()):
-            mask[:, i * SIZE : (i + 1) * SIZE] = 0
-        ranges = score.bootstrap(pred, truth[0], mask, block=SIZE, n=1000, seed=seed)
+            mask[:, i * c.size : (i + 1) * c.size] = 0
+        ranges = score.bootstrap(pred, truth[0], mask, block=c.size, n=1000, seed=seed)
         lines.append({"arm": out.name, **{k: record[k] for k in FIELDS[1:4]}, **score.score(pred, truth[0], mask), **ranges})
     return lines
 
@@ -228,8 +290,8 @@ def table(lines):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pick w029 tiles, crop arm C's maps to them and score every arm on them.")
-    parser.add_argument("--sources", type=Path, default=Path("data/holdbacks.json"))
+    parser = argparse.ArgumentParser(description="Pick tiles, crop arm C's maps to them and score every arm on them.")
+    parser.add_argument("--sources", type=Path, nargs="+")
     parser.add_argument("--contest", choices=CONTESTS, default="a")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("tiles").add_argument("--seed", type=int, default=0)
@@ -243,30 +305,32 @@ def main():
     asker.add_argument("--layers", type=lambda s: [int(v) for v in s.split("-")])
     args = parser.parse_args()
     c = CONTESTS[args.contest]
+    paths = args.sources or c.sources
     if args.command == "ask":
-        src = json.loads(args.sources.read_text())[c.segment]["src"]
-        d = board.depth(src)
+        tiles = read_tiles(c)
+        sources = merge(paths)
+        srcs = {s: sources[s]["src"] for s in segments(tiles)}
+        d = min(board.depth(src) for src in srcs.values())
         layers = args.layers or [0, d]
         if len(args.price) != 2:
             parser.error(f"--price takes <in>,<out>, got {args.price}")
         if len(layers) != 2 or not layers[0] < layers[1] <= d:
-            parser.error(f"--layers {layers} needs A < B <= {d}, the depth of {c.segment}")
-        url = re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/")
-        level = zarr.open_array(f"{url}/2", mode="r")
-        ask(client(), args.model, args.price, layers, level, json.loads((c.out / "tiles.json").read_text()), c)
+            parser.error(f"--layers {layers} needs A < B <= {d}, the shallowest depth of {', '.join(srcs)}")
+        urls = {s: re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/") for s, src in srcs.items()}
+        levels = {s: zarr.open_array(f"{url}/2", mode="r") for s, url in urls.items()}
+        ask(client(), args.model, args.price, layers, levels, tiles, c)
     elif args.command == "crop":
         if args.contest == "b":
             parser.error("villa's model trained on PHerc. 0814, so it has no arm in contest b")
-        crop(re.split(r",(?![^()]*\))", args.runs), json.loads((c.out / "tiles.json").read_text()), c)
+        crop(re.split(r",(?![^()]*\))", args.runs), read_tiles(c), c)
     elif args.command == "score" and args.table:
         print(table(json.loads(c.results.read_text())))
     elif args.command == "tiles":
-        labels, mask = read_sources(args.sources, c)
-        tiles = pick(labels, mask, args.seed, c.per_group, c.cover)
-        c.out.mkdir(parents=True, exist_ok=True)
-        (c.out / "tiles.json").write_text(json.dumps({"segment": c.segment, "seed": args.seed, "size": SIZE, "shape": list(mask.shape), "tiles": tiles}))
+        sources = read_sources(paths, c)
+        tiles = pick(sources, args.seed, c)
+        write_tiles(c, args.seed, {s: list(mask.shape) for s, (_, mask) in sources.items()}, tiles)
     else:
-        lines = score_arms(json.loads((c.out / "tiles.json").read_text()), *read_sources(args.sources, c), args.seed, c)
+        lines = score_arms(read_tiles(c), read_sources(paths, c), args.seed, c)
         c.results.parent.mkdir(parents=True, exist_ok=True)
         c.results.write_text(json.dumps(lines))
 
