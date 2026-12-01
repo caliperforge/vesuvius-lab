@@ -88,7 +88,9 @@ def fetch_labels(segment, root):
     for name in (f"{segment}_inklabels.zarr", f"{segment}_supervision_mask.zarr"):
         if (root / name).exists():
             continue
-        group = f"{holdbacks.REMOTE}/{name}"
+        group = f"{holdbacks.MASKS}/{segment}/{name}"
         entries = [e for prefix in (group, f"{group}/0") for e in crop.list_bucket_tree(crop.BUCKET, prefix=prefix) if e.type == "file"]
+        if not entries:
+            raise ValueError(f"no label files under hf://buckets/{crop.BUCKET}/{group}")
         (root / name / "0").mkdir(parents=True)
-        crop.download_bucket_files(crop.BUCKET, files=[(e, str(root / e.path.removeprefix(f"{holdbacks.REMOTE}/"))) for e in entries])
+        crop.download_bucket_files(crop.BUCKET, files=[(e, str(root / name / e.path.removeprefix(f"{group}/"))) for e in entries])

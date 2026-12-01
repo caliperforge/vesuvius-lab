@@ -1,10 +1,16 @@
+import re
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from scrolllab import h2h, score, tiny
+from scrolllab import crop, h2h, score, tiny
 
 SHAPE = (256, 512)
 TILES = {"shape": list(SHAPE), "size": 256, "tiles": [{"y": 0, "x": 0}, {"y": 0, "x": 256}]}
+SEGMENT = "phercparis4-w07"
+NAMES = (f"{SEGMENT}_inklabels.zarr", f"{SEGMENT}_supervision_mask.zarr")
+REMOTE = f"ink_9um/labels/aligned-scrollprizeorg-21slices/{SEGMENT}"
 
 
 def planted(seed):
@@ -58,3 +64,48 @@ def test_held_out_segment_refused_before_training(segment):
 def test_check_refuses_pair_from_one_scroll_or_other_count(segments, match):
     with pytest.raises(ValueError, match=match):
         tiny.check(segments)
+
+
+@pytest.fixture
+def bucket(monkeypatch):
+    calls = SimpleNamespace(prefixes=[], downloads=[], empty=False)
+
+    def list_bucket_tree(bucket_id, prefix, **_):
+        assert bucket_id == crop.BUCKET
+        calls.prefixes.append(prefix)
+        if calls.empty:
+            return []
+        if prefix.endswith("/0"):
+            return [SimpleNamespace(type="file", path=f"{prefix}/0.0.0")]
+        return [SimpleNamespace(type="file", path=f"{prefix}/.zgroup"), SimpleNamespace(type="directory", path=f"{prefix}/0")]
+
+    def download_bucket_files(bucket_id, files, **_):
+        assert bucket_id == crop.BUCKET
+        calls.downloads.extend((e.path, local) for e, local in files)
+
+    monkeypatch.setattr(crop, "list_bucket_tree", list_bucket_tree)
+    monkeypatch.setattr(crop, "download_bucket_files", download_bucket_files)
+    return calls
+
+
+def test_fetch_labels_reads_21slices_groups_into_root(bucket, tmp_path):
+    tiny.fetch_labels(SEGMENT, tmp_path)
+    assert bucket.prefixes == [p for name in NAMES for p in (f"{REMOTE}/{name}", f"{REMOTE}/{name}/0")]
+    assert bucket.downloads == [
+        (f"{REMOTE}/{name}/{rest}", str(tmp_path / name / rest)) for name in NAMES for rest in (".zgroup", "0/0.0.0")
+    ]
+
+
+def test_fetch_labels_skips_group_already_on_disk(bucket, tmp_path):
+    (tmp_path / NAMES[0]).mkdir()
+    tiny.fetch_labels(SEGMENT, tmp_path)
+    assert bucket.prefixes == [f"{REMOTE}/{NAMES[1]}", f"{REMOTE}/{NAMES[1]}/0"]
+    assert [path for path, _ in bucket.downloads] == [f"{REMOTE}/{NAMES[1]}/.zgroup", f"{REMOTE}/{NAMES[1]}/0/0.0.0"]
+
+
+def test_fetch_labels_empty_listing_raises_naming_path_and_leaves_no_folder(bucket, tmp_path):
+    bucket.empty = True
+    with pytest.raises(ValueError, match=re.escape(f"hf://buckets/scrollprize/datasets/{REMOTE}/{NAMES[0]}")):
+        tiny.fetch_labels(SEGMENT, tmp_path)
+    assert not (tmp_path / NAMES[0]).exists()
+    assert bucket.downloads == []
