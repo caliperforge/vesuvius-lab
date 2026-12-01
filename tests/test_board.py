@@ -89,6 +89,18 @@ def test_table_prints_one_row_per_line(calls, monkeypatch, capsys):
     assert out[2] == "| pherc1667-w029 | [42] | 20000 | abc123 | Tesla T4 | 10.0 | 0.5 | 0.75 | 0.8 |"
 
 
+@pytest.mark.parametrize("flags, used", [((), "data/holdbacks.json"), (("--sources", "sources.json"), "sources.json")])
+def test_sources_default_to_data_holdbacks_json(flags, used, calls, monkeypatch):
+    Path("data").mkdir()
+    Path("data/holdbacks.json").write_text((Path(__file__).parents[1] / "data/holdbacks.json").read_text())
+    run_board(monkeypatch, "--runs", "42@20000", *flags)
+    sources = json.loads(Path(used).read_text())
+    assert [call[call.index("--src") + 1] for call in calls[::2]] == [sources[s]["src"] for s in board.HOLDBACKS]
+    assert [call[-4:] for call in calls[1::2]] == [
+        ["--labels", sources[s]["labels"], "--mask", sources[s]["mask"]] for s in board.HOLDBACKS
+    ]
+
+
 @pytest.mark.parametrize(
     "flags",
     [
@@ -96,7 +108,7 @@ def test_table_prints_one_row_per_line(calls, monkeypatch, capsys):
         ("--runs", "x@1", "--sources", "sources.json"),
         ("--runs", "42@20000", "--sources", "partial.json"),
         ("--runs", "42@20000", "--sources", "nomask.json"),
-        ("--runs", "42@20000"),
+        ("--sources", "sources.json"),
     ],
 )
 def test_bad_arguments_refused_before_any_call(flags, calls, monkeypatch):

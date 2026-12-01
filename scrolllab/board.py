@@ -38,7 +38,7 @@ def infer_and_score(segment, seeds, step, source):
 def main():
     parser = argparse.ArgumentParser(description="Infer and score each run on each hold-back segment.")
     parser.add_argument("--runs")
-    parser.add_argument("--sources", type=Path)
+    parser.add_argument("--sources", type=Path, default=Path("data/holdbacks.json"))
     parser.add_argument("--again", action="store_true")
     parser.add_argument("--table", action="store_true")
     args = parser.parse_args()
@@ -46,8 +46,8 @@ def main():
     if args.table:
         print(table(board.values()))
         return
-    if not (args.runs and args.sources):
-        parser.error("--runs and --sources are required without --table")
+    if not args.runs:
+        parser.error("--runs is required without --table")
     matches = [RUN.fullmatch(entry) for entry in args.runs.split(",")]
     if not all(matches):
         parser.error(f"--runs takes <seed>@<step> or ensemble@<step>, got {args.runs!r}")

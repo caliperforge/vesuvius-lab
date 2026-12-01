@@ -1,0 +1,12 @@
+{
+  "pherc1667-w029": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20251212185248-w029_20251212185248662_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/",
+    "labels": "data/labels/pherc1667-w029_inklabels.zarr",
+    "mask": "data/labels/pherc1667-w029_validation_mask.zarr"
+  },
+  "pherc0814-46527": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/surface-volumes/2.399um-0.22m-78keV-volume-20260309142202.zarr/",
+    "labels": "data/labels/pherc0814-46527_inklabels.zarr",
+    "mask": "data/labels/pherc0814-46527_validation_mask.zarr"
+  }
+}
