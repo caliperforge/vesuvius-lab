@@ -7,7 +7,7 @@ import pytest
 from scrolllab import crop, h2h, score, tiny
 
 SHAPE = (256, 512)
-TILES = {"shape": list(SHAPE), "size": 256, "tiles": [{"y": 0, "x": 0}, {"y": 0, "x": 256}]}
+TILES = {"shape": list(SHAPE), "size": 64, "tiles": [{"y": y, "x": x} for y in range(0, SHAPE[0], 64) for x in range(0, SHAPE[1], 64)]}
 SEGMENT = "phercparis4-w07"
 NAMES = (f"{SEGMENT}_inklabels.zarr", f"{SEGMENT}_supervision_mask.zarr")
 REMOTE = f"ink_9um/labels/aligned-scrollprizeorg-21slices/{SEGMENT}"
@@ -33,16 +33,17 @@ def predicted():
 def test_training_on_planted_texture_beats_chance(predicted):
     _, steps, _, labels, probs = predicted
     pred = np.hstack(list(np.rint(probs.astype(np.float32) * 255).astype(np.uint8)))
+    truth = np.hstack([labels[t["y"] : t["y"] + 64, t["x"] : t["x"] + 64] for t in TILES["tiles"]])
     assert steps == 30
-    assert score.score(pred, labels, np.ones_like(labels))["auc"] > 0.75
+    assert score.score(pred, truth, np.ones_like(truth))["auc"] > 0.75
 
 
 def test_prediction_parses_as_stage_contract(predicted, tmp_path):
     net, _, volume, _, probs = predicted
-    assert probs.dtype == np.float16 and probs.shape == (2, 256, 256)
+    assert probs.dtype == np.float16 and probs.shape == (32, 64, 64)
     assert ((probs >= 0) & (probs <= 1)).all()
     h2h.write_stage(tmp_path, probs, {k: 0 for k in h2h.KEYS})
-    assert np.array_equal(h2h.read_stage(tmp_path, 2)[0], probs)
+    assert np.array_equal(h2h.read_stage(tmp_path, 32, 64)[0], probs)
     with pytest.raises(ValueError, match=r"has \(h, w\) \(256, 500\), not tiles.json's \(256, 512\)"):
         tiny.predict(net, volume[:, :, :500], TILES, "cpu")
 

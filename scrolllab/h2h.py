@@ -26,13 +26,14 @@ class Contest(NamedTuple):
     cover: float
     union: bool
     size: int
+    shown: int
     min_group: int
     sources: tuple[Path, ...]
 
 
 CONTESTS = {
-    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 20, 0.75, False, 128, 12, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
-    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 256, 30, (Path("data/holdbacks.json"),)),
+    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 30, 0.75, False, 64, 128, 30, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
+    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 64, 256, 30, (Path("data/holdbacks.json"),)),
 }
 STRIDE = 64
 SPLIT = 0.10
@@ -166,10 +167,10 @@ def client():
     return anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"])
 
 
-def render(level, tile, a, b, size):
+def render(level, tile, a, b, size, shown):
     y, x = tile["y"], tile["x"]
     pooled = np.asarray(level[4 * a : 4 * b, y : y + size, x : x + size]).reshape(b - a, 4, size, size).mean(1)
-    views = [pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3))]
+    views = [np.repeat(np.repeat(v, shown // size, 0), shown // size, 1) for v in (pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3)))]
     return [imagecodecs.png_encode(np.rint(v / np.iinfo(level.dtype).max * 255).astype(np.uint8)) for v in views]
 
 
@@ -203,10 +204,10 @@ def ask(api, model, price, layers, levels, tiles, c):
     usage, failed, maps, digest = [0, 0], [], [], hashlib.sha256()
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
-        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size)
+        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size, shown=c.shown)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(api, model, pngs, usage, c.size)
+        grid = ask_tile(api, model, pngs, usage, c.shown)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))
@@ -233,7 +234,7 @@ def write_stage(out, probs, record):
     (out / "run.json").write_text(json.dumps({k: record[k] for k in KEYS}))
 
 
-def read_stage(out, n_tiles, size=256):
+def read_stage(out, n_tiles, size):
     record = json.loads((out / "run.json").read_text())
     missing = [k for k in KEYS if k not in record]
     if missing:
