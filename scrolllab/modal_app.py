@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -48,12 +49,50 @@ def _bytes(path):
     return sum(f.stat().st_size for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file())
 
 
+def _bad(root):
+    bad = []
+    for meta in Path(root).rglob(".zarray"):
+        arr = zarr.open_array(str(meta.parent), mode="r")
+        for chunk in meta.parent.rglob("*"):
+            if chunk.is_dir() or chunk.name.startswith("."):
+                continue
+            coord = map(int, chunk.relative_to(meta.parent).as_posix().replace("/", ".").split("."))
+            try:
+                arr[tuple(slice(i * c, (i + 1) * c) for i, c in zip(coord, arr.chunks))]
+            except RuntimeError:
+                bad.append(chunk)
+    return bad
+
+
+def _resync(source, dest):
+    bad = _bad(dest)
+    for _ in range(2):
+        if not bad:
+            return
+        for path in bad:
+            path.unlink()
+            rel = path.relative_to(dest).as_posix()
+            subprocess.run(["aws", "s3", "cp", "--no-sign-request", f"{source}{rel}", str(path)], check=True)
+        bad = _bad(dest)
+    if bad:
+        raise RuntimeError(f"chunks fail to decode after 2 re-syncs: {', '.join(map(str, bad))}")
+
+
 @app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=3600)
 def fetch(segment, source, dest, pairs):
-    if not Path(run.input_path(segment), ".zgroup").exists():
+    root = run.input_path(segment)
+    pooled = Path(root, ".zgroup").exists()
+    if not pooled:
         subprocess.run(["aws", "s3", "sync", "--no-sign-request", source, dest], check=True)
-        if segment != "w035":
-            pool.pool(str(Path(dest).parent), segment, Path(run.input_path(segment)).parent)
+    _resync(source, dest)
+    if segment != "w035":
+        if not pooled:
+            pool.pool(str(Path(dest).parent), segment, Path(root).parent)
+        if _bad(f"{root}/0"):
+            shutil.rmtree(root)
+            pool.pool(str(Path(dest).parent), segment, Path(root).parent)
+            if bad := _bad(f"{root}/0"):
+                raise RuntimeError(f"pooled chunks fail to decode: {', '.join(map(str, bad))}")
     for seed, step in pairs:
         if not Path(run.checkpoint(seed, step)).exists():
             name = f"hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
