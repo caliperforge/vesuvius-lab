@@ -1,9 +1,11 @@
+import importlib
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import modal
 import numpy as np
 import pytest
 import zarr
@@ -116,12 +118,12 @@ def test_bad_refuses_zarray_with_filters(tmp_path):
         chunks.bad(tmp_path / "2")
 
 
-def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, monkeypatch):
+def train_main(tmp_path, monkeypatch, steps):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "data/h2h_b").mkdir(parents=True)
     (tmp_path / "data/holdbacks.json").write_text(json.dumps({"pherc0814-46527": {"src": "s3://bkt/c.zarr"}}))
     (tmp_path / "data/h2h_b/tiles.json").write_text(json.dumps({"segment": "pherc0814-46527"}))
-    calls, events = [], []
+    calls, events, runs = [], [], []
 
     def starmap(inputs):
         calls.append(list(inputs))
@@ -130,16 +132,48 @@ def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, mon
 
     def tiny_run(*args):
         events.append("tiny_run")
+        runs.append(args)
         return "probs", {}
 
+    monkeypatch.setattr(modal_app, "tiny_steps", SimpleNamespace(remote=lambda train: steps))
     monkeypatch.setattr(modal_app, "fetch", SimpleNamespace(starmap=starmap))
     monkeypatch.setattr(modal_app, "tiny_run", SimpleNamespace(remote=tiny_run))
     monkeypatch.setattr(modal_app.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="abc\n"))
     monkeypatch.setattr(h2h, "write_stage", lambda *a: None)
     modal_app.main(train="pherc0139-a=s3://bkt/a.zarr,pherc1667-b=s3://bkt/b.zarr", contest="b")
+    return calls, events, runs
+
+
+def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, monkeypatch):
+    calls, events, runs = train_main(tmp_path, monkeypatch, 0)
     assert calls == [[
         ("pherc0139-a", "s3://bkt/a.zarr/2/", "/vol/pherc0139-a/pherc0139-a.zarr/2", ()),
         ("pherc1667-b", "s3://bkt/b.zarr/2/", "/vol/pherc1667-b/pherc1667-b.zarr/2", ()),
         ("pherc0814-46527", "s3://bkt/c.zarr/2/", "/vol/pherc0814-46527/pherc0814-46527.zarr/2", ()),
     ]]
     assert events == ["fetch", "fetch", "fetch", "tiny_run"]
+    assert runs[0][-1] == 0
+
+
+def test_train_skips_training_when_checkpoint_exists(tmp_path, monkeypatch):
+    calls, events, runs = train_main(tmp_path, monkeypatch, 1200)
+    assert calls == [[("pherc0814-46527", "s3://bkt/c.zarr/2/", "/vol/pherc0814-46527/pherc0814-46527.zarr/2", ())]]
+    assert events == ["fetch", "tiny_run"]
+    assert runs[0][-1] == 1200
+
+
+def test_tiny_run_declares_three_hours_and_32_gb(monkeypatch):
+    declared, function = {}, modal.App.function
+
+    def spy(self, **kwargs):
+        decorate = function(self, **kwargs)
+
+        def record(f):
+            declared[f.__name__] = kwargs
+            return decorate(f)
+
+        return record
+
+    monkeypatch.setattr(modal.App, "function", spy)
+    importlib.reload(modal_app)
+    assert (declared["tiny_run"]["timeout"], declared["tiny_run"]["memory"]) == (10800, 32768)

@@ -63,6 +63,24 @@ def test_slabs_are_view_sized_centred_and_padded():
     assert (slabs[0][:, :o, :o] == 0.5).all()
 
 
+def test_train_budget_counts_from_first_step(monkeypatch):
+    clock, slab = [0], tiny.slab
+
+    def monotonic():
+        clock[0] += 10
+        return clock[0]
+
+    def slow(volume):
+        clock[0] += 1000
+        return slab(volume)
+
+    monkeypatch.setattr(tiny.time, "monotonic", monotonic)
+    monkeypatch.setattr(tiny, "slab", slow)
+    data = {segment: (*planted(seed), np.ones(SHAPE, np.uint8)) for seed, segment in enumerate(("s1-a", "s2-b"))}
+    assert tiny.train(data, steps=3, seconds=60, seed=0, device="cpu")[1] == 3
+    assert tiny.train(data, steps=10**9, seconds=60, seed=0, device="cpu")[1] == 5
+
+
 @pytest.mark.parametrize("segment", tiny.HELD_OUT)
 def test_held_out_segment_refused_before_training(segment):
     with pytest.raises(ValueError, match=f"{segment} is held out"):

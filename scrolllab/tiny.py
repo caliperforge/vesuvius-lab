@@ -44,12 +44,14 @@ def slab(volume):
 
 def train(data, steps, seconds, seed, device):
     check(list(data))
-    start = time.monotonic()
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
+    t0 = time.monotonic()
     sets = []
     for volume, labels, mask in data.values():
         sets.append((slab(volume), labels > 0, mask > 0, np.flatnonzero(mask > 0)))
+    start = time.monotonic()
+    print(f"slab load: {start - t0:.0f} s")
     net = Net().to(device)
     optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
     step = 0
@@ -64,6 +66,7 @@ def train(data, steps, seconds, seed, device):
         loss.backward()
         optimizer.step()
         step += 1
+    print(f"training: {time.monotonic() - start:.0f} s, {step} steps")
     return net, step
 
 

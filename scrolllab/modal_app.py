@@ -138,25 +138,45 @@ def infer(pairs, gpu, segment, tta, layers):
     return record
 
 
-@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=3600)
-def tiny_run(train, tiles, commit):
-    labels = Path("/vol/labels")
-    data = {}
-    for seg in train:
-        tiny.fetch_labels(seg, labels)
-        ink, channel = score.read_zarr(labels / f"{seg}_inklabels.zarr")
-        mask = score.read_zarr(labels / f"{seg}_supervision_mask.zarr", channel)[0]
-        data[seg] = (zarr.open_array(f"{run.input_path(seg)}/0", mode="r"), ink, mask)
-    VOLUME.commit()
-    start = time.monotonic()
-    net, steps = tiny.train(data, 10**9, 3000, 0, "cuda")
-    checkpoint = f"/vol/tiny/{'_'.join(train)}.pt"
-    Path(checkpoint).parent.mkdir(exist_ok=True)
-    torch.save(net.state_dict(), checkpoint)
+def _checkpoint(train):
+    return f"/vol/tiny/{'_'.join(train)}.pt"
+
+
+@app.function(image=IMAGE, volumes={"/vol": VOLUME})
+def tiny_steps(train):
+    path = _checkpoint(train)
+    return torch.load(path, map_location="cpu")["steps"] if Path(path).exists() else 0
+
+
+@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=10800, memory=32768)
+def tiny_run(train, tiles, commit, steps):
+    checkpoint = _checkpoint(train)
+    if steps:
+        start = time.monotonic()
+        net = tiny.Net()
+        net.load_state_dict(torch.load(checkpoint, map_location="cuda")["state"])
+        net.to("cuda")
+    else:
+        t0 = time.monotonic()
+        labels = Path("/vol/labels")
+        data = {}
+        for seg in train:
+            tiny.fetch_labels(seg, labels)
+            ink, channel = score.read_zarr(labels / f"{seg}_inklabels.zarr")
+            mask = score.read_zarr(labels / f"{seg}_supervision_mask.zarr", channel)[0]
+            data[seg] = (zarr.open_array(f"{run.input_path(seg)}/0", mode="r"), ink, mask)
+        VOLUME.commit()
+        start = time.monotonic()
+        print(f"labels: {start - t0:.0f} s")
+        net, steps = tiny.train(data, 10**9, 3000, 0, "cuda")
+        Path(checkpoint).parent.mkdir(exist_ok=True)
+        torch.save({"state": net.state_dict(), "steps": steps}, checkpoint)
+        VOLUME.commit()
+    t0 = time.monotonic()
     volume = zarr.open_array(f"{run.input_path(tiles['segment'])}/0", mode="r")
     probs = tiny.predict(net, volume, tiles, "cuda")
+    print(f"prediction: {time.monotonic() - t0:.0f} s")
     seconds = time.monotonic() - start
-    VOLUME.commit()
     return probs, {
         "model": "scrolllab tiny",
         "checkpoint": checkpoint,
@@ -186,9 +206,10 @@ def main(
         tiny.check(list(srcs))
         tiles = json.loads((c.out / "tiles.json").read_text()) | {"view": c.view}
         commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        segments = [*srcs.items(), (c.segment, sources[c.segment]["src"])]
+        steps = tiny_steps.remote(list(srcs))
+        segments = [*([] if steps else srcs.items()), (c.segment, sources[c.segment]["src"])]
         list(fetch.starmap((seg, *run.sync(seg, s), ()) for seg, s in segments))
-        probs, record = tiny_run.remote(list(srcs), tiles, commit)
+        probs, record = tiny_run.remote(list(srcs), tiles, commit, steps)
         h2h.write_stage(c.out / "tiny", probs, record)
         return
     if ens:
