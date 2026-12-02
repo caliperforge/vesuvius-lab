@@ -266,6 +266,7 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     calls = ask(monkeypatch, lambda n: answer(text(GRID.tolist())))
     assert len(calls) == 60
     assert h2h.GRID_SCHEMA["additionalProperties"] is False
+    assert not any(f'"{key}"' in json.dumps(h2h.GRID_SCHEMA) for key in ("minItems", "maxItems", "minimum", "maximum"))
     for call, tile in zip(calls, read_tiles()["tiles"]):
         assert call["model"] == "claude-opus-5-5"
         assert call["output_config"] == {"format": {"type": "json_schema", "schema": h2h.GRID_SCHEMA}}
@@ -293,7 +294,7 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     [
         answer(SimpleNamespace(type="text", text="not json")),
         answer(text(GRID[:15].tolist())),
-        answer(text(np.where(GRID > 0.5, 1.5, GRID).tolist())),
+        answer(text(np.where(GRID > 0.5, 1.2, GRID).tolist())),
         answer(text(np.where(GRID > 0.5, np.nan, GRID).tolist())),
         answer(SimpleNamespace(type="tool_use", name="ink_grid", input={"grid": GRID.tolist()})),
     ],

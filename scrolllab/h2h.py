@@ -47,14 +47,7 @@ GRID_SCHEMA = {
         "grid": {
             "type": "array",
             "description": f"Ink probabilities for the outlined square only: {GRID} rows of {GRID} cells.",
-            "minItems": GRID,
-            "maxItems": GRID,
-            "items": {
-                "type": "array",
-                "minItems": GRID,
-                "maxItems": GRID,
-                "items": {"type": "number", "minimum": 0, "maximum": 1},
-            },
+            "items": {"type": "array", "items": {"type": "number"}},
         },
     },
     "required": ["grid"],
