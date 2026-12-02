@@ -40,26 +40,23 @@ SPLIT = 0.10
 KEYS = ("model", "checkpoint", "commit", "input_hash", "options", "seconds", "cost")
 FIELDS = ("arm", "model", "seconds", "cost", "balanced_accuracy", "auc")
 GRID = 16
-TOOL = {
-    "name": "ink_grid",
-    "description": "Report the probability of ink in each {cell} x {cell} pixel cell of the tile.",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "grid": {
+GRID_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "grid": {
+            "type": "array",
+            "minItems": GRID,
+            "maxItems": GRID,
+            "items": {
                 "type": "array",
                 "minItems": GRID,
                 "maxItems": GRID,
-                "items": {
-                    "type": "array",
-                    "minItems": GRID,
-                    "maxItems": GRID,
-                    "items": {"type": "number", "minimum": 0, "maximum": 1},
-                },
+                "items": {"type": "number", "minimum": 0, "maximum": 1},
             },
         },
-        "required": ["grid"],
     },
+    "required": ["grid"],
+    "additionalProperties": False,
 }
 PROMPT = (
     "The 4 images are one {size} x {size} tile of a flattened papyrus scroll surface from a CT scan: first the mean over the"
@@ -175,9 +172,9 @@ def render(level, tile, a, b, size, shown):
 
 
 def read_grid(response):
-    blocks = [b for b in response.content if b.type == "tool_use" and b.name == TOOL["name"]]
+    blocks = [b for b in response.content if b.type == "text"]
     try:
-        grid = np.asarray(blocks[0].input["grid"], dtype=float)
+        grid = np.asarray(json.loads(blocks[0].text)["grid"], dtype=float)
     except (IndexError, KeyError, TypeError, ValueError):
         return None
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
@@ -185,12 +182,11 @@ def read_grid(response):
 
 def ask_tile(api, model, pngs, usage, size):
     cell = size // GRID
-    tool = TOOL | {"description": TOOL["description"].format(cell=cell)}
     images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
     messages = [{"role": "user", "content": [*images, {"type": "text", "text": PROMPT.format(size=size, cell=cell, last=cell - 1)}]}]
     for _ in range(2):
         response = api.messages.create(
-            model=model, max_tokens=4096, messages=messages, tools=[tool], tool_choice={"type": "tool", "name": TOOL["name"]}
+            model=model, max_tokens=4096, messages=messages, output_config={"format": {"type": "json_schema", "schema": GRID_SCHEMA}}
         )
         usage[0] += response.usage.input_tokens
         usage[1] += response.usage.output_tokens
@@ -219,7 +215,7 @@ def ask(api, model, price, layers, levels, tiles, c):
         "checkpoint": model,
         "commit": git.stdout.strip(),
         "input_hash": digest.hexdigest(),
-        "options": {"layers": layers, "price": price, "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed},
+        "options": {"layers": layers, "price": price, "effort": "medium", "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed},
         "seconds": seconds,
         "cost": (usage[0] * price[0] + usage[1] * price[1]) / 1e6,
     })
