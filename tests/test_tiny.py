@@ -1,8 +1,11 @@
+import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import zarr
 
 from scrolllab import crop, h2h, score, tiny
 
@@ -79,9 +82,24 @@ def test_check_refuses_pair_from_one_scroll_or_other_count(segments, match):
         tiny.check(segments)
 
 
+def truncated_group(group):
+    level = group / "0"
+    level.mkdir(parents=True)
+    (level / ".zarray").write_text(json.dumps({
+        "zarr_format": 2, "shape": [4, 16, 16], "chunks": [4, 16, 16], "dtype": "|u1",
+        "compressor": {"id": "blosc", "cname": "zstd", "clevel": 5, "shuffle": 1, "blocksize": 0},
+        "fill_value": 0, "order": "C", "filters": None, "dimension_separator": ".",
+    }))
+    zarr.open_array(str(level), mode="r+")[:] = np.arange(4 * 16 * 16, dtype=np.uint8).reshape(4, 16, 16)
+    chunk = level / "0.0.0"
+    good = chunk.read_bytes()
+    chunk.write_bytes(good[: len(good) // 2])
+    return {".zarray": (level / ".zarray").read_bytes(), "0.0.0": good}, chunk
+
+
 @pytest.fixture
 def bucket(monkeypatch):
-    calls = SimpleNamespace(prefixes=[], downloads=[], empty=False)
+    calls = SimpleNamespace(prefixes=[], downloads=[], empty=False, served={"0.0.0": b""})
 
     def list_bucket_tree(bucket_id, prefix, **_):
         assert bucket_id == crop.BUCKET
@@ -89,12 +107,14 @@ def bucket(monkeypatch):
         if calls.empty:
             return []
         if prefix.endswith("/0"):
-            return [SimpleNamespace(type="file", path=f"{prefix}/0.0.0")]
+            return [SimpleNamespace(type="file", path=f"{prefix}/{name}") for name in calls.served]
         return [SimpleNamespace(type="file", path=f"{prefix}/.zgroup"), SimpleNamespace(type="directory", path=f"{prefix}/0")]
 
     def download_bucket_files(bucket_id, files, **_):
         assert bucket_id == crop.BUCKET
         calls.downloads.extend((e.path, local) for e, local in files)
+        for e, local in files:
+            Path(local).write_bytes(calls.served.get(Path(e.path).name, b""))
 
     monkeypatch.setattr(crop, "list_bucket_tree", list_bucket_tree)
     monkeypatch.setattr(crop, "download_bucket_files", download_bucket_files)
@@ -122,3 +142,21 @@ def test_fetch_labels_empty_listing_raises_naming_path_and_leaves_no_folder(buck
         tiny.fetch_labels(SEGMENT, tmp_path)
     assert not (tmp_path / NAMES[0]).exists()
     assert bucket.downloads == []
+
+
+def test_fetch_labels_redownloads_truncated_cached_group(bucket, tmp_path):
+    bucket.served, _ = truncated_group(tmp_path / NAMES[0])
+    tiny.fetch_labels(SEGMENT, tmp_path)
+    assert [path for path, _ in bucket.downloads if NAMES[0] in path] == [
+        f"{REMOTE}/{NAMES[0]}/{rest}" for rest in (".zgroup", "0/.zarray", "0/0.0.0")
+    ]
+    volume = zarr.open_array(str(tmp_path / NAMES[0] / "0"), mode="r")[:]
+    np.testing.assert_array_equal(volume, np.arange(4 * 16 * 16, dtype=np.uint8).reshape(4, 16, 16))
+
+
+def test_fetch_labels_refuses_group_truncated_after_two_downloads(bucket, tmp_path):
+    served, chunk = truncated_group(tmp_path / NAMES[0])
+    bucket.served = served | {"0.0.0": chunk.read_bytes()}
+    with pytest.raises(RuntimeError, match=re.escape(str(chunk))):
+        tiny.fetch_labels(SEGMENT, tmp_path)
+    assert bucket.downloads.count((f"{REMOTE}/{NAMES[0]}/0/0.0.0", str(chunk))) == 2

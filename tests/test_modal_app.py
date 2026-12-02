@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import zarr
 
-from scrolllab import h2h, modal_app
+from scrolllab import chunks, h2h, modal_app
 
 SOURCE = "s3://bkt/SEG.zarr/2/"
 
@@ -68,6 +68,28 @@ def test_fetch_refuses_chunk_corrupt_after_two_resyncs(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=re.escape(str(chunk))):
         modal_app._resync(SOURCE, str(tmp_path / "2"))
     assert len(calls) == 2
+    assert not (tmp_path / "2" / ".checked").exists()
+
+
+def test_resync_writes_checked_and_skips_check_while_count_matches(tmp_path, monkeypatch):
+    _, chunk, good = corrupt_level(tmp_path / "2")
+    chunk.write_bytes(good)
+    assert modal_app._resync(SOURCE, str(tmp_path / "2")) == (4, 0, 0)
+    assert (tmp_path / "2" / ".checked").read_text() == "4"
+    monkeypatch.setattr(chunks, "bad", lambda root: pytest.fail("checked again"))
+    assert modal_app._resync(SOURCE, str(tmp_path / "2")) == (4, 0, 0)
+
+
+def test_resync_checks_again_when_chunk_count_changes(tmp_path, monkeypatch):
+    _, chunk, good = corrupt_level(tmp_path / "2")
+    chunk.write_bytes(good)
+    modal_app._resync(SOURCE, str(tmp_path / "2"))
+    chunk.unlink()
+    checked = []
+    monkeypatch.setattr(chunks, "bad", lambda root: checked.append(root) or [])
+    assert modal_app._resync(SOURCE, str(tmp_path / "2")) == (3, 0, 0)
+    assert checked == [str(tmp_path / "2")]
+    assert (tmp_path / "2" / ".checked").read_text() == "3"
 
 
 def test_bad_returns_only_truncated_chunk_through_32_workers(tmp_path, monkeypatch):
@@ -78,20 +100,20 @@ def test_bad_returns_only_truncated_chunk_through_32_workers(tmp_path, monkeypat
         workers.append(max_workers)
         return ThreadPoolExecutor(max_workers)
 
-    monkeypatch.setattr(modal_app, "ThreadPoolExecutor", spy)
-    assert modal_app._bad(tmp_path / "2") == [chunk]
+    monkeypatch.setattr(chunks, "ThreadPoolExecutor", spy)
+    assert chunks.bad(tmp_path / "2") == [chunk]
     assert workers == [32]
 
 
 def test_bad_returns_only_truncated_raw_chunk(tmp_path):
     chunk = raw_level(tmp_path / "2")
-    assert modal_app._bad(tmp_path / "2") == [chunk]
+    assert chunks.bad(tmp_path / "2") == [chunk]
 
 
 def test_bad_refuses_zarray_with_filters(tmp_path):
     raw_level(tmp_path / "2", [{"id": "delta", "dtype": "|u1"}])
     with pytest.raises(ValueError, match=re.escape(str(tmp_path / "2" / ".zarray"))):
-        modal_app._bad(tmp_path / "2")
+        chunks.bad(tmp_path / "2")
 
 
 def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, monkeypatch):

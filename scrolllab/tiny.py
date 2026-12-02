@@ -1,3 +1,4 @@
+import shutil
 import time
 
 import numpy as np
@@ -5,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from scrolllab import crop, holdbacks
+from scrolllab import chunks, crop, holdbacks
 
 WINDOW = 64
 DEPTH = 16
@@ -90,13 +91,22 @@ def predict(net, volume, tiles, device):
     return torch.stack(probs).cpu().numpy().astype(np.float16)
 
 
+def _download(segment, root, name):
+    group = f"{holdbacks.MASKS}/{segment}/{name}"
+    entries = [e for prefix in (group, f"{group}/0") for e in crop.list_bucket_tree(crop.BUCKET, prefix=prefix) if e.type == "file"]
+    if not entries:
+        raise ValueError(f"no label files under hf://buckets/{crop.BUCKET}/{group}")
+    (root / name / "0").mkdir(parents=True)
+    crop.download_bucket_files(crop.BUCKET, files=[(e, str(root / name / e.path.removeprefix(f"{group}/"))) for e in entries])
+
+
 def fetch_labels(segment, root):
     for name in (f"{segment}_inklabels.zarr", f"{segment}_supervision_mask.zarr"):
-        if (root / name).exists():
-            continue
-        group = f"{holdbacks.MASKS}/{segment}/{name}"
-        entries = [e for prefix in (group, f"{group}/0") for e in crop.list_bucket_tree(crop.BUCKET, prefix=prefix) if e.type == "file"]
-        if not entries:
-            raise ValueError(f"no label files under hf://buckets/{crop.BUCKET}/{group}")
-        (root / name / "0").mkdir(parents=True)
-        crop.download_bucket_files(crop.BUCKET, files=[(e, str(root / name / e.path.removeprefix(f"{group}/"))) for e in entries])
+        for tries in range(3):
+            if not (root / name).exists():
+                _download(segment, root, name)
+            if not (bad := chunks.bad(root / name)):
+                break
+            shutil.rmtree(root / name)
+            if tries == 2:
+                raise RuntimeError(f"chunks fail to decode after 2 re-downloads: {', '.join(map(str, bad))}")

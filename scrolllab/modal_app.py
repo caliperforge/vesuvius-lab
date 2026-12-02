@@ -1,21 +1,17 @@
 import hashlib
 import json
-import math
 import shutil
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
 import modal
-import numcodecs
-import numpy as np
 import torch
 import zarr
 
-from scrolllab import pool, run, score, tiny
+from scrolllab import chunks, pool, run, score, tiny
 
 VILLA = "/villa/vesuvius"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
@@ -53,38 +49,11 @@ def _bytes(path):
     return sum(f.stat().st_size for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file())
 
 
-def _chunks(root):
-    for path in Path(root).rglob(".zarray"):
-        meta = json.loads(path.read_text())
-        if meta["filters"]:
-            raise ValueError(f"{path}: filters are set")
-        codec = numcodecs.get_codec(meta["compressor"]) if meta["compressor"] else None
-        size = math.prod(meta["chunks"]) * np.dtype(meta["dtype"]).itemsize
-        for chunk in path.parent.rglob("*"):
-            if not (chunk.is_dir() or chunk.name.startswith(".")):
-                yield codec, size, chunk
-
-
-def _decodes(triple):
-    codec, size, chunk = triple
-    data = chunk.read_bytes()
-    if codec is None:
-        return len(data) == size
-    try:
-        codec.decode(data)
-    except RuntimeError:
-        return False
-    return True
-
-
-def _bad(root):
-    triples = list(_chunks(root))
-    with ThreadPoolExecutor(32) as executor:
-        return [chunk for (_, _, chunk), ok in zip(triples, executor.map(_decodes, triples)) if not ok]
-
-
 def _resync(source, dest):
-    bad = _bad(dest)
+    count, checked = sum(1 for _ in chunks.each(dest)), Path(dest, ".checked")
+    if checked.exists() and checked.read_text() == str(count):
+        return count, 0, 0
+    bad = chunks.bad(dest)
     first, copied = len(bad), 0
     for _ in range(2):
         if not bad:
@@ -94,10 +63,11 @@ def _resync(source, dest):
             rel = path.relative_to(dest).as_posix()
             subprocess.run(["aws", "s3", "cp", "--no-sign-request", f"{source}{rel}", str(path)], check=True)
         copied += len(bad)
-        bad = _bad(dest)
+        bad = chunks.bad(dest)
     if bad:
         raise RuntimeError(f"chunks fail to decode after 2 re-syncs: {', '.join(map(str, bad))}")
-    return sum(1 for _ in _chunks(dest)), first, copied
+    checked.write_text(str(count))
+    return count, first, copied
 
 
 @app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=10800)
@@ -111,10 +81,10 @@ def fetch(segment, source, dest, pairs):
     if segment != "w035":
         if not pooled:
             pool.pool(str(Path(dest).parent), segment, Path(root).parent)
-        if _bad(f"{root}/0"):
+        if chunks.bad(f"{root}/0"):
             shutil.rmtree(root)
             pool.pool(str(Path(dest).parent), segment, Path(root).parent)
-            if bad := _bad(f"{root}/0"):
+            if bad := chunks.bad(f"{root}/0"):
                 raise RuntimeError(f"pooled chunks fail to decode: {', '.join(map(str, bad))}")
     for seed, step in pairs:
         if not Path(run.checkpoint(seed, step)).exists():
@@ -177,6 +147,7 @@ def tiny_run(train, tiles, commit):
         ink, channel = score.read_zarr(labels / f"{seg}_inklabels.zarr")
         mask = score.read_zarr(labels / f"{seg}_supervision_mask.zarr", channel)[0]
         data[seg] = (zarr.open_array(f"{run.input_path(seg)}/0", mode="r"), ink, mask)
+    VOLUME.commit()
     start = time.monotonic()
     net, steps = tiny.train(data, 10**9, 3000, 0, "cuda")
     checkpoint = f"/vol/tiny/{'_'.join(train)}.pt"
