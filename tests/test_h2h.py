@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import itertools
 import json
 import re
 import shutil
@@ -14,7 +15,7 @@ import pytest
 import tifffile
 import zarr
 
-from scrolllab import h2h, holdbacks, models, records, run, score
+from scrolllab import h2h, holdbacks, models, records, render, run, score
 from tests import test_holdbacks
 from tests.test_holdbacks import ATTRS, group_files
 from tests.test_models import RESULT, Sdk
@@ -160,6 +161,12 @@ def images(call):
     return [base64.b64decode(b["source"]["data"]) for b in call["messages"][0]["content"] if b["type"] == "image"]
 
 
+def number(panel):
+    cells = (panel[: 7 * render.SCALE : render.SCALE, :: render.SCALE] == 255).astype(int)
+    glyphs = ("".join(map(str, cells[1:6, 1 + 4 * i : 4 + 4 * i].ravel())) for i in itertools.count())
+    return int("".join(str(render.FONT.index(g)) for g in itertools.takewhile(render.FONT.__contains__, glyphs)))
+
+
 def test_same_seed_picks_same_tiles_inside_mask(labels, monkeypatch):
     picks = []
     for seed in (0, 0, 1):
@@ -289,8 +296,34 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
-    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "backend": "api", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024}
+    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "backend": "api", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024, "modes": ["flat"], "view": 256}
     assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.6)
+
+
+@pytest.mark.parametrize(
+    "flags, shapes, square, options",
+    [
+        (
+            ["--xsec", "--sheet", "--rgb", "--stats", "--view", "1040"],
+            [(16, 1040)] * 6 + [(1040, 2084, 3)] + [(1056, 1040, 3)] * 4,
+            "outlined 64 x 64 square at rows and columns 488-551;",
+            {"modes": ["xsec", "sheet", "stats", "rgb"], "view": 1040, "shown": 1040},
+        ),
+        (
+            ["--rgb", "--sheet", "--flat"],
+            [(1024, 1024)] * 4 + [(1024, 2052, 3)],
+            "outlined 256 x 256 square at rows and columns 384-639;",
+            {"modes": ["flat", "sheet", "rgb"], "view": 256, "shown": 1024},
+        ),
+    ],
+)
+def test_ask_records_modes_and_view(flags, shapes, square, options, scan, monkeypatch):
+    calls = ask(monkeypatch, lambda n: answer(text(GRID.tolist())), *flags)
+    assert len(calls) == 60
+    assert all(len(images(call)) == len(shapes) and square in call["messages"][0]["content"][-1]["text"] for call in calls)
+    assert [imagecodecs.png_decode(png).shape for png in images(calls[0])] == shapes
+    _, record = h2h.read_stage(MODEL, 60, 64)
+    assert {k: record["options"][k] for k in options} == options
 
 
 @pytest.mark.parametrize(
@@ -317,8 +350,22 @@ def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, mo
     assert line["blocks"] == 59
 
 
-@pytest.mark.parametrize("flags", [["--layers", "0-3"], ["--layers", "1-1"], ["--layers", "0-1-2"], ["--backend", "other"]])
-def test_ask_refuses_layers_past_depth_or_unknown_backend(flags, scan, monkeypatch):
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--layers", "0-3"],
+        ["--layers", "1-1"],
+        ["--layers", "0-1-2"],
+        ["--backend", "other"],
+        ["--rgb"],
+        ["--flat", "--rgb"],
+        ["--view", "64"],
+        ["--view", "67"],
+        ["--stats", "--layers", "0-1"],
+        ["--xsec", "--layers", "1-2"],
+    ],
+)
+def test_ask_refuses_bad_layers_backend_modes_or_view(flags, scan, monkeypatch):
     monkeypatch.setattr(models, "client", lambda: pytest.fail("a refused flag made a client"))
     with pytest.raises(SystemExit):
         run_h2h(monkeypatch, "ask", "--price", "5,25", *flags)
@@ -352,10 +399,62 @@ def test_render_shows_padded_view_centred_on_tile_with_outline(contest):
     expected = padded[:, 64 : 64 + c.view, 128 : 128 + c.view].repeat(r, 1).repeat(r, 2).astype(np.uint8)
     lo, hi = 383, 640
     expected[:, [lo, hi], lo : hi + 1] = expected[:, lo : hi + 1, [lo, hi]] = 255
-    shown = [imagecodecs.png_decode(png) for png in h2h.render(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown)]
+    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown, ["flat"])]
     assert [v.shape for v in shown] == [(1024, 1024)] * 4
     assert np.array_equal(np.stack(shown), expected)
     assert (expected[:, 0] == 128).all() and (expected[:, -1] == 128).all() and (expected[:, :, -1] == 128).all()
+
+
+def test_xsec_cuts_rows_then_columns_with_depth_down_and_square_marked():
+    level = np.random.default_rng(0).integers(0, 16, (12, 512, 512), np.uint8) * 16
+    view = level.reshape(3, 4, 512, 512).mean(1)[:, 32:288, 32:288]
+    cuts = [view[:, i] for i in (112, 128, 144)] + [view[:, :, i] for i in (112, 128, 144)]
+    expected = np.stack(cuts).astype(np.uint8).repeat(8, 1).repeat(4, 2)
+    expected[:, :, [383, 640]] = 255
+    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 128, "x": 128}, 0, 3, 64, 256, 1024, ["xsec"])]
+    assert [v.shape for v in shown] == [(24, 1024)] * 6
+    assert np.array_equal(np.stack(shown), expected)
+
+
+@pytest.mark.parametrize("view", [256, 1040])
+@pytest.mark.parametrize("modes, channels", [(["sheet"], (0,)), (["sheet", "rgb"], (-1, 0, 1))])
+def test_sheet_fits_long_edge_with_numbered_outlined_panels(view, modes, channels):
+    a, n, p = 1, 27, 426
+    level = np.broadcast_to(np.repeat(np.arange(a + n) * 8, 4).astype(np.uint8)[:, None, None], (4 * (a + n), 64, 64))
+    [png] = render.images(level, {"y": 0, "x": 0}, a, a + n, 64, view, view * max(1, 1024 // view), modes)
+    sheet = np.atleast_3d(imagecodecs.png_decode(png))
+    assert sheet.shape == (5 * p + 16, 2576, len(channels))
+    start, square = (view - 64) // 2 * p // view, 64 * p // view
+    lo, hi, mid = start - 1, start + square, start + square // 2
+    for k in range(n):
+        panel = sheet[k // 6 * (p + 4) :][:p, k % 6 * (p + 4) :][:, :p]
+        assert (panel[[lo, hi], lo : hi + 1] == 255).all() and (panel[lo : hi + 1, [lo, hi]] == 255).all()
+        assert panel[mid, mid].tolist() == [8 * (a + min(max(k + d, 0), n - 1)) for d in channels]
+        assert number(panel[..., 0]) == a + k
+
+
+def test_stats_gives_known_column_through_viridis_with_legend():
+    pooled = np.random.default_rng(0).random((4, 8, 8)) * 255
+    pooled[:, 5, 7] = [10, 30, 10, 30]
+    assert render.stats(pooled)[:, 5, 7].tolist() == [10, 1, 20, 20]
+    assert render.VIRIDIS.shape == (256, 3)
+    assert render.VIRIDIS[[0, -1]].tolist() == [[0x44, 0x01, 0x54], [0xFD, 0xE7, 0x25]]
+    level = np.broadcast_to(np.repeat(np.array([10, 30, 10, 30], np.uint8), 4)[:, None, None], (16, 256, 256))
+    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 96, "x": 96}, 0, 4, 64, 256, 1024, ["stats"])]
+    for image, i in zip(shown, [20, 85, 20, 20], strict=True):
+        expected = np.broadcast_to(render.VIRIDIS[i], (1024, 1024, 3)).copy()
+        expected[[383, 640], 383:641] = expected[383:641, [383, 640]] = 255
+        assert image.shape == (1040, 1024, 3)
+        assert np.array_equal(image[:1024], expected)
+        assert (image[1024:] == render.VIRIDIS[np.arange(1024) // 4]).all()
+
+
+def test_check_refuses_too_many_or_too_large_images():
+    for shapes in ([(3001, 1)] + [(1, 1)] * 20, [(1, 1)] * 601):
+        with pytest.raises(ValueError):
+            render.check([np.zeros(s, np.uint8) for s in shapes])
+    for shapes in ([(3000, 1)] * 21, [(1, 3001)] + [(1, 1)] * 19, [(1, 1)] * 600):
+        render.check([np.zeros(s, np.uint8) for s in shapes])
 
 
 def test_missing_labels_and_mask_fetched_once(labels, bucket, monkeypatch):

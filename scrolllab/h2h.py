@@ -8,12 +8,11 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-import imagecodecs
 import numpy as np
 import tifffile
 import zarr
 
-from scrolllab import board, holdbacks, models, records, run, score
+from scrolllab import board, holdbacks, models, records, render, run, score
 from scrolllab import crop as hf
 
 
@@ -52,8 +51,7 @@ GRID_SCHEMA = {
     "additionalProperties": False,
 }
 PROMPT = (
-    "The 4 images are one {shown} x {shown} view of a flattened papyrus scroll surface from a CT scan: first the mean over the"
-    " depth window, then single slices a quarter, a half and three quarters of the way through it."
+    "{images}"
     " Score only the outlined {square} x {square} square at rows and columns {start}-{end}; the rest of the view is context."
     " Give the probability of ink in each {cell} x {cell} pixel cell of that square:"
     " grid[i][j] covers its rows {cell}i-{cell}i+{last} and columns {cell}j-{cell}j+{last}."
@@ -153,27 +151,6 @@ def cut(arrays, tiles, what):
     return [arrays[t["segment"]][t["y"] : t["y"] + size, t["x"] : t["x"] + size] for t in tiles["tiles"]]
 
 
-def outline(size, view, shown):
-    return (view - size) // 2 * shown // view, size * shown // view
-
-
-def render(level, tile, a, b, size, view, shown):
-    o, (h, w) = (view - size) // 2, level.shape[1:]
-    y, x = tile["y"] - o, tile["x"] - o
-    y0, y1, x0, x1 = max(y, 0), min(y + view, h), max(x, 0), min(x + view, w)
-    pooled = np.asarray(level[4 * a : 4 * b, y0:y1, x0:x1]).reshape(b - a, 4, y1 - y0, x1 - x0).mean(1)
-    pooled = np.pad(pooled, ((0, 0), (y0 - y, y + view - y1), (x0 - x, x + view - x1)), constant_values=np.iinfo(level.dtype).max / 2)
-    idx = np.arange(shown) * view // shown
-    start, square = outline(size, view, shown)
-    lo, hi = start - 1, start + square
-    pngs = []
-    for v in (pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3))):
-        image = np.rint(v[np.ix_(idx, idx)] / np.iinfo(level.dtype).max * 255).astype(np.uint8)
-        image[[lo, hi], lo : hi + 1] = image[lo : hi + 1, [lo, hi]] = 255
-        pngs.append(imagecodecs.png_encode(image))
-    return pngs
-
-
 def read_grid(answer):
     try:
         grid = np.asarray(answer["grid"], dtype=float)
@@ -182,10 +159,10 @@ def read_grid(answer):
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
 
 
-def ask_tile(backend, model, price, pngs, usage, c):
-    start, square = outline(c.size, c.view, c.shown)
+def ask_tile(backend, model, price, pngs, described, usage, c):
+    start, square = render.outline(c.size, c.view, c.shown)
     cell = square // GRID
-    prompt = PROMPT.format(shown=c.shown, square=square, start=start, end=start + square - 1, cell=cell, last=cell - 1)
+    prompt = PROMPT.format(images=described, square=square, start=start, end=start + square - 1, cell=cell, last=cell - 1)
     images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
     content = [*images, {"type": "text", "text": prompt}]
     for _ in range(2):
@@ -199,14 +176,15 @@ def ask_tile(backend, model, price, pngs, usage, c):
     return None
 
 
-def ask(backend, model, price, layers, levels, tiles, c):
+def ask(backend, model, price, layers, levels, tiles, c, modes):
     usage, failed, maps, digest = {"input_tokens": 0, "output_tokens": 0}, [], [], hashlib.sha256()
+    described = render.describe(modes, *layers, size=c.size, view=c.view, shown=c.shown)
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
-        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown)
+        pngs = render.images(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown, modes=modes)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(backend, model, price, pngs, usage, c)
+        grid = ask_tile(backend, model, price, pngs, described, usage, c)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))
@@ -219,7 +197,7 @@ def ask(backend, model, price, layers, levels, tiles, c):
         "checkpoint": model,
         "commit": git.stdout.strip(),
         "input_hash": digest.hexdigest(),
-        "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown} | ({"subscription": True} if sdk else {}),
+        "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown, "modes": modes, "view": c.view} | ({"subscription": True} if sdk else {}),
         "seconds": seconds,
         "cost": None if sdk else (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1e6,
     })
@@ -302,6 +280,9 @@ def main():
     asker.add_argument("--price", required=True, type=lambda s: [float(v) for v in s.split(",")], help="USD per million input,output tokens")
     asker.add_argument("--layers", type=lambda s: [int(v) for v in s.split("-")])
     asker.add_argument("--backend", choices=["api", "sdk", "auto"], default="auto")
+    for mode in render.FLAGS:
+        asker.add_argument(f"--{mode}", action="append_const", const=mode, dest="modes")
+    asker.add_argument("--view", type=int)
     args = parser.parse_args()
     c = CONTESTS[args.contest]
     paths = args.sources or c.sources
@@ -315,9 +296,18 @@ def main():
             parser.error(f"--price takes <in>,<out>, got {args.price}")
         if len(layers) != 2 or not layers[0] < layers[1] <= d:
             parser.error(f"--layers {layers} needs A < B <= {d}, the shallowest depth of {', '.join(srcs)}")
+        modes = [m for m in render.FLAGS if m in (args.modes or ["flat"])]
+        view = c.view if args.view is None else args.view
+        if "rgb" in modes and "sheet" not in modes:
+            parser.error("--rgb colours the --sheet panels, so it needs --sheet")
+        if view < c.size + 2 or (view - c.size) % 2:
+            parser.error(f"--view {view} needs at least {c.size + 2} px and an even margin around the {c.size} px tile")
+        if layers[1] - layers[0] < 2 and {"stats", "xsec"} & set(modes):
+            parser.error(f"--stats and --xsec need at least 2 layers, got --layers {layers}")
+        c = c._replace(view=view, shown=view * max(1, c.shown // view))
         urls = {s: re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/") for s, src in srcs.items()}
         levels = {s: zarr.open_array(f"{url}/2", mode="r") for s, url in urls.items()}
-        ask(args.backend, args.model, args.price, layers, levels, tiles, c)
+        ask(args.backend, args.model, args.price, layers, levels, tiles, c, modes)
     elif args.command == "crop":
         if args.contest == "b":
             parser.error("villa's model trained on PHerc. 0814, so it has no arm in contest b")
