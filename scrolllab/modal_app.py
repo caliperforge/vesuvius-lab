@@ -4,10 +4,12 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
 import modal
+import numcodecs
 import torch
 import zarr
 
@@ -49,42 +51,54 @@ def _bytes(path):
     return sum(f.stat().st_size for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file())
 
 
-def _bad(root):
-    bad = []
+def _chunks(root):
     for meta in Path(root).rglob(".zarray"):
-        arr = zarr.open_array(str(meta.parent), mode="r")
+        codec = numcodecs.get_codec(json.loads(meta.read_text())["compressor"])
         for chunk in meta.parent.rglob("*"):
-            if chunk.is_dir() or chunk.name.startswith("."):
-                continue
-            coord = map(int, chunk.relative_to(meta.parent).as_posix().replace("/", ".").split("."))
-            try:
-                arr[tuple(slice(i * c, (i + 1) * c) for i, c in zip(coord, arr.chunks))]
-            except RuntimeError:
-                bad.append(chunk)
-    return bad
+            if not (chunk.is_dir() or chunk.name.startswith(".")):
+                yield codec, chunk
+
+
+def _decodes(pair):
+    codec, chunk = pair
+    try:
+        codec.decode(chunk.read_bytes())
+    except RuntimeError:
+        return False
+    return True
+
+
+def _bad(root):
+    pairs = list(_chunks(root))
+    with ThreadPoolExecutor(32) as executor:
+        return [chunk for (_, chunk), ok in zip(pairs, executor.map(_decodes, pairs)) if not ok]
 
 
 def _resync(source, dest):
     bad = _bad(dest)
+    first, copied = len(bad), 0
     for _ in range(2):
         if not bad:
-            return
+            break
         for path in bad:
             path.unlink()
             rel = path.relative_to(dest).as_posix()
             subprocess.run(["aws", "s3", "cp", "--no-sign-request", f"{source}{rel}", str(path)], check=True)
+        copied += len(bad)
         bad = _bad(dest)
     if bad:
         raise RuntimeError(f"chunks fail to decode after 2 re-syncs: {', '.join(map(str, bad))}")
+    return sum(1 for _ in _chunks(dest)), first, copied
 
 
-@app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=3600)
+@app.function(image=IMAGE, volumes={"/vol": VOLUME}, timeout=10800)
 def fetch(segment, source, dest, pairs):
+    start = time.monotonic()
     root = run.input_path(segment)
     pooled = Path(root, ".zgroup").exists()
     if not pooled:
         subprocess.run(["aws", "s3", "sync", "--no-sign-request", source, dest], check=True)
-    _resync(source, dest)
+    checked, first, copied = _resync(source, dest)
     if segment != "w035":
         if not pooled:
             pool.pool(str(Path(dest).parent), segment, Path(root).parent)
@@ -104,6 +118,7 @@ def fetch(segment, source, dest, pairs):
     for path in (run.input_path(segment), *(run.checkpoint(*pair) for pair in pairs)):
         print(f"{path}: {_bytes(path)} bytes")
     VOLUME.commit()
+    print(f"{segment}: {checked} chunks checked, {first} bad, {copied} re-synced, {time.monotonic() - start:.0f} s")
 
 
 def _attempt(pairs, batch_size, segment, tta, layers):
@@ -191,8 +206,8 @@ def main(
         tiny.check(list(srcs))
         tiles = json.loads((c.out / "tiles.json").read_text()) | {"view": c.view}
         commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        for seg, s in [*srcs.items(), (c.segment, sources[c.segment]["src"])]:
-            fetch.remote(seg, *run.sync(seg, s), ())
+        segments = [*srcs.items(), (c.segment, sources[c.segment]["src"])]
+        list(fetch.starmap((seg, *run.sync(seg, s), ()) for seg, s in segments))
         probs, record = tiny_run.remote(list(srcs), tiles, commit)
         h2h.write_stage(c.out / "tiny", probs, record)
         return

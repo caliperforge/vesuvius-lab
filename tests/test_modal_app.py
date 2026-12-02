@@ -1,12 +1,14 @@
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import zarr
 
-from scrolllab import modal_app
+from scrolllab import h2h, modal_app
 
 SOURCE = "s3://bkt/SEG.zarr/2/"
 
@@ -51,3 +53,45 @@ def test_fetch_refuses_chunk_corrupt_after_two_resyncs(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=re.escape(str(chunk))):
         modal_app._resync(SOURCE, str(tmp_path / "2"))
     assert len(calls) == 2
+
+
+def test_bad_returns_only_truncated_chunk_through_32_workers(tmp_path, monkeypatch):
+    _, chunk, _ = corrupt_level(tmp_path / "2")
+    workers = []
+
+    def spy(max_workers):
+        workers.append(max_workers)
+        return ThreadPoolExecutor(max_workers)
+
+    monkeypatch.setattr(modal_app, "ThreadPoolExecutor", spy)
+    assert modal_app._bad(tmp_path / "2") == [chunk]
+    assert workers == [32]
+
+
+def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data/h2h_b").mkdir(parents=True)
+    (tmp_path / "data/holdbacks.json").write_text(json.dumps({"pherc0814-46527": {"src": "s3://bkt/c.zarr"}}))
+    (tmp_path / "data/h2h_b/tiles.json").write_text(json.dumps({"segment": "pherc0814-46527"}))
+    calls, events = [], []
+
+    def starmap(inputs):
+        calls.append(list(inputs))
+        for _ in calls[-1]:
+            yield events.append("fetch")
+
+    def tiny_run(*args):
+        events.append("tiny_run")
+        return "probs", {}
+
+    monkeypatch.setattr(modal_app, "fetch", SimpleNamespace(starmap=starmap))
+    monkeypatch.setattr(modal_app, "tiny_run", SimpleNamespace(remote=tiny_run))
+    monkeypatch.setattr(modal_app.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="abc\n"))
+    monkeypatch.setattr(h2h, "write_stage", lambda *a: None)
+    modal_app.main(train="pherc0139-a=s3://bkt/a.zarr,pherc1667-b=s3://bkt/b.zarr", contest="b")
+    assert calls == [[
+        ("pherc0139-a", "s3://bkt/a.zarr/2/", "/vol/pherc0139-a/pherc0139-a.zarr/2", ()),
+        ("pherc1667-b", "s3://bkt/b.zarr/2/", "/vol/pherc1667-b/pherc1667-b.zarr/2", ()),
+        ("pherc0814-46527", "s3://bkt/c.zarr/2/", "/vol/pherc0814-46527/pherc0814-46527.zarr/2", ()),
+    ]]
+    assert events == ["fetch", "fetch", "fetch", "tiny_run"]
