@@ -273,19 +273,19 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
         assert "tools" not in call and "tool_choice" not in call
         prompt = call["messages"][0]["content"][-1]
         assert prompt["type"] == "text"
-        assert "one 128 x 128 view" in prompt["text"]
-        assert "outlined 32 x 32 square at rows and columns 48-79;" in prompt["text"]
-        assert "grid[i][j] covers its rows 2i-2i+1 and columns 2j-2j+1." in prompt["text"]
+        assert "one 1024 x 1024 view" in prompt["text"]
+        assert "outlined 256 x 256 square at rows and columns 384-639;" in prompt["text"]
+        assert "grid[i][j] covers its rows 16i-16i+15 and columns 16j-16j+15." in prompt["text"]
         for png, v in zip(images(call), SCANS[tile["segment"]][2], strict=True):
             image = imagecodecs.png_decode(png)
-            assert image.shape == (128, 128)
-            assert (image[48:80, 48:80] == v).all()
-            assert (image[[47, 80], 47:81] == 255).all() and (image[47:81, [47, 80]] == 255).all()
+            assert image.shape == (1024, 1024)
+            assert (image[384:640, 384:640] == v).all()
+            assert (image[[383, 640], 383:641] == 255).all() and (image[383:641, [383, 640]] == 255).all()
     probs, record = h2h.read_stage(MODEL, 60, 64)
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
-    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "input_tokens": 60000, "output_tokens": 12000, "failed": []}
+    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024}
     assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.6)
 
 
@@ -325,14 +325,14 @@ def test_ask_refuses_layers_past_depth(layers, scan, monkeypatch):
 def test_render_shows_padded_view_centred_on_tile_with_outline(contest):
     c = h2h.CONTESTS[contest]
     level = np.random.default_rng(0).integers(0, 16, (16, 192, 192), np.uint8) * 16
-    o, r = (c.view - c.size) // 2, c.view // c.shown
+    o, r = (c.view - c.size) // 2, c.shown // c.view
     pooled = level.reshape(4, 4, 192, 192).mean(1)
     padded = np.pad(np.stack([pooled.mean(0), *pooled[1:]]), ((0, 0), (o, c.view), (o, c.view)), constant_values=128)
-    expected = padded[:, 64 : 64 + c.view : r, 128 : 128 + c.view : r].astype(np.uint8)
-    lo, hi = o // r - 1, (o + c.size) // r
+    expected = padded[:, 64 : 64 + c.view, 128 : 128 + c.view].repeat(r, 1).repeat(r, 2).astype(np.uint8)
+    lo, hi = 383, 640
     expected[:, [lo, hi], lo : hi + 1] = expected[:, lo : hi + 1, [lo, hi]] = 255
     shown = [imagecodecs.png_decode(png) for png in h2h.render(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown)]
-    assert [v.shape for v in shown] == [(c.shown, c.shown)] * 4
+    assert [v.shape for v in shown] == [(1024, 1024)] * 4
     assert np.array_equal(np.stack(shown), expected)
     assert (expected[:, 0] == 128).all() and (expected[:, -1] == 128).all() and (expected[:, :, -1] == 128).all()
 

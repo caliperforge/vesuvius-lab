@@ -33,8 +33,8 @@ class Contest(NamedTuple):
 
 
 CONTESTS = {
-    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 30, 0.75, False, 64, 256, 128, 30, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
-    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 64, 256, 256, 30, (Path("data/holdbacks.json"),)),
+    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 30, 0.75, False, 64, 256, 1024, 30, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
+    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 64, 256, 1024, 30, (Path("data/holdbacks.json"),)),
 }
 STRIDE = 64
 SPLIT = 0.10
@@ -228,7 +228,7 @@ def ask(api, model, price, layers, levels, tiles, c):
         "checkpoint": model,
         "commit": git.stdout.strip(),
         "input_hash": digest.hexdigest(),
-        "options": {"layers": layers, "price": price, "effort": "medium", "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed},
+        "options": {"layers": layers, "price": price, "effort": "medium", "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed, "shown": c.shown},
         "seconds": seconds,
         "cost": (usage[0] * price[0] + usage[1] * price[1]) / 1e6,
     })
