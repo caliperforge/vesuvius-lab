@@ -32,8 +32,8 @@ def answer(*blocks):
     return SimpleNamespace(content=list(blocks), usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
 
 
-def tool_use(grid):
-    return SimpleNamespace(type="tool_use", name="ink_grid", input={"grid": grid})
+def text(grid):
+    return SimpleNamespace(type="text", text=json.dumps({"grid": grid}))
 
 
 class Stub:
@@ -263,36 +263,38 @@ def test_score_range_contains_point_score(preds, labels, monkeypatch):
 
 
 def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
-    calls = ask(monkeypatch, lambda n: answer(tool_use(GRID.tolist())))
+    calls = ask(monkeypatch, lambda n: answer(text(GRID.tolist())))
     assert len(calls) == 60
+    assert h2h.GRID_SCHEMA["additionalProperties"] is False
     for call, tile in zip(calls, read_tiles()["tiles"]):
         assert call["model"] == "claude-opus-5-5"
-        assert call["tools"] == [h2h.TOOL | {"description": "Report the probability of ink in each 8 x 8 pixel cell of the tile."}]
-        assert call["tool_choice"] == {"type": "tool", "name": "ink_grid"}
-        text = call["messages"][0]["content"][-1]
-        assert text["type"] == "text"
-        assert "one 128 x 128 tile" in text["text"] and "grid[i][j] covers rows 8i-8i+7 and columns 8j-8j+7." in text["text"]
+        assert call["output_config"] == {"format": {"type": "json_schema", "schema": h2h.GRID_SCHEMA}}
+        assert "tools" not in call and "tool_choice" not in call
+        prompt = call["messages"][0]["content"][-1]
+        assert prompt["type"] == "text"
+        assert "one 128 x 128 tile" in prompt["text"] and "grid[i][j] covers rows 8i-8i+7 and columns 8j-8j+7." in prompt["text"]
         views = SCANS[tile["segment"]][2]
         assert [imagecodecs.png_decode(png).tolist() for png in images(call)] == [np.full((128, 128), v).tolist() for v in views]
     probs, record = h2h.read_stage(MODEL, 60, 64)
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
-    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "input_tokens": 60000, "output_tokens": 12000, "failed": []}
+    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "input_tokens": 60000, "output_tokens": 12000, "failed": []}
     assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.6)
 
 
 @pytest.mark.parametrize(
     "bad",
     [
-        answer(SimpleNamespace(type="text", text=json.dumps({"grid": GRID.tolist()}))),
-        answer(tool_use(GRID[:15].tolist())),
-        answer(tool_use(np.where(GRID > 0.5, 1.5, GRID).tolist())),
-        answer(tool_use(np.where(GRID > 0.5, np.nan, GRID).tolist())),
+        answer(SimpleNamespace(type="text", text="not json")),
+        answer(text(GRID[:15].tolist())),
+        answer(text(np.where(GRID > 0.5, 1.5, GRID).tolist())),
+        answer(text(np.where(GRID > 0.5, np.nan, GRID).tolist())),
+        answer(SimpleNamespace(type="tool_use", name="ink_grid", input={"grid": GRID.tolist()})),
     ],
 )
 def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, monkeypatch):
-    calls = ask(monkeypatch, lambda n: bad if n < 3 else answer(tool_use(GRID.tolist())))
+    calls = ask(monkeypatch, lambda n: bad if n < 3 else answer(text(GRID.tolist())))
     assert len(calls) == 62
     assert all(len(images(call)) == 4 for call in calls)
     probs, record = h2h.read_stage(MODEL, 60, 64)
