@@ -7,7 +7,7 @@ from pathlib import Path
 
 import zarr
 
-from scrolllab import run
+from scrolllab import records, run
 
 RESULTS = Path("results/board.jsonl")
 HOLDBACKS = ("pherc1667-w029", "pherc0814-46527")
@@ -76,7 +76,7 @@ def infer_and_score(segment, entry, source):
     name = key(segment, entry)
     modal = ["uv", "run", "modal", "run", "scrolllab/modal_app.py", "--segment", segment, "--src", source["src"]]
     subprocess.run([*modal, *parse(entry)[3]], check=True)
-    record = json.loads(Path("data/runs", name, "run.json").read_text())
+    record = records.to_board(records.read_run(Path("data/runs", name, "run.json")))
     score = score_run(name, source)
     return {"segment": segment, "run": entry} | {k: (record | score)[k] for k in FIELDS[2:] + RANGES}
 

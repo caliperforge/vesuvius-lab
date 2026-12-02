@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import zarr
 
-from scrolllab import board, run
+from scrolllab import board, records, run
 
 SOURCES = {
     seg: {"src": f"s3://bucket/{seg}.zarr/", "labels": f"{seg}_inklabels.zarr", "mask": f"{seg}_validation_mask.zarr"}
@@ -42,7 +42,7 @@ def calls(tmp_path, monkeypatch):
         layers = tuple(map(int, flag("--layers").split("-"))) if "--layers" in argv else None
         out = Path("data/runs", run.name(pairs, flag("--segment"), "--tta" in argv, layers))
         out.mkdir(parents=True, exist_ok=True)
-        (out / "run.json").write_text(json.dumps({**RECORD, "batch_size": 4}))
+        records.write_run(out / "run.json", records.from_board({**RECORD, "checkpoint": "a.pth", "input_hash": "0" * 64, "batch_size": 4}))
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(board.subprocess, "run", fake)

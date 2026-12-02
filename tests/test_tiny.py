@@ -8,6 +8,7 @@ import pytest
 import zarr
 
 from scrolllab import crop, h2h, score, tiny
+from tests.test_records import RUN
 
 SHAPE = (256, 512)
 TILES = {"shape": list(SHAPE), "size": 64, "view": 256, "tiles": [{"y": y, "x": x} for y in range(0, SHAPE[0], 64) for x in range(0, SHAPE[1], 64)]}
@@ -45,7 +46,7 @@ def test_prediction_parses_as_stage_contract(predicted, tmp_path):
     net, _, volume, _, probs = predicted
     assert probs.dtype == np.float16 and probs.shape == (32, 64, 64)
     assert ((probs >= 0) & (probs <= 1)).all()
-    h2h.write_stage(tmp_path, probs, {k: 0 for k in h2h.KEYS})
+    h2h.write_stage(tmp_path, probs, RUN)
     assert np.array_equal(h2h.read_stage(tmp_path, 32, 64)[0], probs)
     with pytest.raises(ValueError, match=r"has \(h, w\) \(256, 500\), not tiles.json's \(256, 512\)"):
         tiny.predict(net, volume[:, :, :500], TILES, "cpu")

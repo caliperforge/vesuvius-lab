@@ -11,7 +11,7 @@ import modal
 import torch
 import zarr
 
-from scrolllab import chunks, pool, run, score, tiny
+from scrolllab import chunks, pool, records, run, score, tiny
 
 VILLA = "/villa/vesuvius"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
@@ -100,6 +100,19 @@ def fetch(segment, source, dest, pairs):
     print(f"{segment}: {checked} chunks checked, {first} bad, {copied} re-synced, {time.monotonic() - start:.0f} s")
 
 
+def _input_hash(root):
+    cached = Path(f"{root}.sha256")
+    if cached.exists():
+        return cached.read_text()
+    files = {f.relative_to(root).as_posix(): f for f in Path(root).rglob("*") if f.is_file()}
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        digest.update(rel.encode())
+        digest.update(files[rel].read_bytes())
+    cached.write_text(digest.hexdigest())
+    return digest.hexdigest()
+
+
 def _attempt(pairs, batch_size, segment, tta, layers):
     command = run.command(pairs, batch_size, segment, tta, layers)
     proc = subprocess.Popen(command, cwd=VILLA, stderr=subprocess.PIPE, text=True)
@@ -132,7 +145,8 @@ def infer(pairs, gpu, segment, tta, layers):
     shape = "import sys, tifffile; print(*tifffile.TiffFile(sys.argv[1]).pages[0].shape)"
     output = run.output(pairs, segment, tta, layers)
     height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, output).split())
-    record = run.record(pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, segment, tta, layers)
+    input_hash = _input_hash(run.input_path(segment))
+    record = run.record(pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, input_hash, segment, tta, layers)
     Path(output).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
@@ -224,7 +238,7 @@ def main(
     out = Path("data/runs", name)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.tif").write_bytes(b"".join(VOLUME.read_file(f"predictions/{name}.tif")))
-    (out / "run.json").write_text(json.dumps(record, indent=2))
+    records.write_run(out / "run.json", records.from_board(record))
     Path("results").mkdir(exist_ok=True)
     with open("results/log.jsonl", "a") as log:
         log.write(json.dumps(record | {"date": date.today().isoformat()}) + "\n")

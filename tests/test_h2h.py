@@ -13,16 +13,17 @@ import pytest
 import tifffile
 import zarr
 
-from scrolllab import h2h, holdbacks, run, score
+from scrolllab import h2h, holdbacks, records, run, score
 from tests import test_holdbacks
 from tests.test_holdbacks import ATTRS, group_files
+from tests.test_records import RUN
 from tests.test_score import stack, write_group
 
 bucket = test_holdbacks.bucket
 SHAPES = {"pherc1-a": (1024, 1536), "pherc2-b": (1536, 1024), "pherc3-c": (1280, 1280)}
 SHAPE_B = (4096, 4096)
 SCANS = {"pherc1-a": (8, 32, (112, 48, 176, 176)), "pherc2-b": (12, 20, (70, 30, 110, 110)), "pherc3-c": (16, 16, (56, 24, 88, 88))}
-RECORD = {"villa_commit": "abc123", "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5}
+RECORD = {"model": "villa hybrid_3d2d", "checkpoint": "a.pth", "commit": "abc123", "input_hash": "0" * 64, "options": {"card": "Tesla T4"}, "seconds": 10.0, "cost": 0.5}
 ARM_C = {"43@75000": ("seed43_step75000", (43,)), "ensemble@75000": ("ensemble_step75000", (42, 43))}
 GRID = np.arange(256).reshape(16, 16) / 255
 MODEL = Path("data/h2h/claude-opus-5-5")
@@ -111,7 +112,7 @@ def preds(labels, monkeypatch):
             tif(segment, entry).parent.mkdir(parents=True)
             preds[entry][segment] = (lab * 100 + rng.integers(0, 156, lab.shape)).astype(np.uint8)
             tifffile.imwrite(tif(segment, entry), preds[entry][segment])
-            (tif(segment, entry).parent / "run.json").write_text(json.dumps(RECORD))
+            records.write_run(tif(segment, entry).parent / "run.json", RECORD)
     return preds
 
 
@@ -233,7 +234,7 @@ def test_arm_c_output_parses_as_stage_contract(preds, monkeypatch):
 )
 def test_contract_reader_refuses_bad_map_or_record(n, value, dtype, drop, match, tmp_path):
     write_zarr(tmp_path / "map.zarr", np.full((n, 64, 64), value, dtype))
-    (tmp_path / "run.json").write_text(json.dumps({k: 0 for k in h2h.KEYS if k != drop}))
+    (tmp_path / "run.json").write_text(json.dumps({k: v for k, v in RUN.items() if k != drop}))
     with pytest.raises(ValueError, match=match):
         h2h.read_stage(tmp_path, 60, 64)
 
@@ -408,11 +409,11 @@ def test_contest_b_too_few_tiles_refused(contest_b, monkeypatch):
 def test_contest_b_scores_its_own_arms_against_union(contest_b, monkeypatch, capsys):
     labels, union = contest_b
     run_h2h(monkeypatch, "--contest", "b", "tiles")
-    h2h.write_stage(Path("data/h2h/stray"), np.zeros((40, 256, 256)), {k: 0 for k in h2h.KEYS})
+    h2h.write_stage(Path("data/h2h/stray"), np.zeros((40, 256, 256)), RUN)
     rng = np.random.default_rng(1)
     probs = {arm: rng.random((60, 64, 64)).astype(np.float16) for arm in ("claude-opus-5-5", "tiny")}
     for arm, p in probs.items():
-        h2h.write_stage(Path("data/h2h_b", arm), p, {k: 0 for k in h2h.KEYS} | {"options": {}})
+        h2h.write_stage(Path("data/h2h_b", arm), p, RUN)
     run_h2h(monkeypatch, "--contest", "b", "score")
     lines = json.loads(Path("results/h2h_b.json").read_text())
     assert [line["arm"] for line in lines] == list(probs)

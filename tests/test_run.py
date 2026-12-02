@@ -119,11 +119,12 @@ def test_cost_refuses_unpriced_card():
 
 def test_record():
     pairs = ((42, 20000), (43, 75000))
-    record = run.record(pairs, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000, tta=True)
+    record = run.record(pairs, "L4", "NVIDIA L4", 1, True, 50.0, 9000, 300, 4000, "0" * 64, tta=True)
     assert record.keys() == {
-        "villa_commit", "seeds", "checkpoint", "input", "card", "batch_size", "oom_retry", "command",
+        "villa_commit", "seeds", "checkpoint", "input", "input_hash", "card", "batch_size", "oom_retry", "command",
         "wall_seconds", "peak_memory_mib", "height", "width", "price_per_second", "cost_usd",
     }
+    assert record["input_hash"] == "0" * 64
     assert record["seeds"] == [42, 43]
     assert record["checkpoint"] == run.checkpoint(42, 20000)
     assert record["cost_usd"] == run.cost("L4", 50.0)

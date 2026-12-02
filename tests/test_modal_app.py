@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import json
 import re
@@ -116,6 +117,19 @@ def test_bad_refuses_zarray_with_filters(tmp_path):
     raw_level(tmp_path / "2", [{"id": "delta", "dtype": "|u1"}])
     with pytest.raises(ValueError, match=re.escape(str(tmp_path / "2" / ".zarray"))):
         chunks.bad(tmp_path / "2")
+
+
+def test_input_hash_digests_sorted_paths_and_bytes_then_reads_cache(tmp_path):
+    root = tmp_path / "seg_9um.zarr"
+    (root / "0").mkdir(parents=True)
+    files = {".zgroup": b"{}", "0/0.0.0": b"chunk", "0/.zarray": b"meta"}
+    for rel, data in files.items():
+        (root / rel).write_bytes(data)
+    expected = hashlib.sha256(b"".join(rel.encode() + files[rel] for rel in sorted(files))).hexdigest()
+    assert modal_app._input_hash(str(root)) == expected
+    assert Path(f"{root}.sha256").read_text() == expected
+    (root / "0/0.0.0").write_bytes(b"changed")
+    assert modal_app._input_hash(str(root)) == expected
 
 
 def train_main(tmp_path, monkeypatch, steps):

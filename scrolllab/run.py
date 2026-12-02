@@ -54,13 +54,14 @@ def cost(gpu, seconds):
 
 
 def record(
-    pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak_memory_mib, height, width, segment="w035", tta=False, layers=None
+    pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak_memory_mib, height, width, input_hash, segment="w035", tta=False, layers=None
 ):
     return {
         "villa_commit": VILLA_COMMIT,
         "seeds": [seed for seed, _ in pairs],
         "checkpoint": checkpoint(*pairs[0]),
         "input": input_path(segment),
+        "input_hash": input_hash,
         "card": card,
         "batch_size": batch_size,
         "oom_retry": oom_retry,

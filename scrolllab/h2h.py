@@ -14,7 +14,7 @@ import numpy as np
 import tifffile
 import zarr
 
-from scrolllab import board, holdbacks, run, score
+from scrolllab import board, holdbacks, records, run, score
 from scrolllab import crop as hf
 
 
@@ -38,7 +38,6 @@ CONTESTS = {
 }
 STRIDE = 64
 SPLIT = 0.10
-KEYS = ("model", "checkpoint", "commit", "input_hash", "options", "seconds", "cost")
 FIELDS = ("arm", "model", "seconds", "cost", "balanced_accuracy", "auc")
 GRID = 16
 GRID_SCHEMA = {
@@ -240,14 +239,11 @@ def write_stage(out, probs, record):
         str(out / "map.zarr"), shape=probs.shape, chunks=(1, *probs.shape[1:]), dtype="float16", zarr_format=2, overwrite=True
     )
     array[:] = probs
-    (out / "run.json").write_text(json.dumps({k: record[k] for k in KEYS}))
+    records.write_run(out / "run.json", record)
 
 
 def read_stage(out, n_tiles, size):
-    record = json.loads((out / "run.json").read_text())
-    missing = [k for k in KEYS if k not in record]
-    if missing:
-        raise ValueError(f"{out}/run.json lacks {', '.join(missing)}")
+    record = records.read_run(out / "run.json")
     probs = np.asarray(zarr.open_array(str(out / "map.zarr"), mode="r")[:])
     if probs.dtype != np.float16:
         raise ValueError(f"{out}/map.zarr is {probs.dtype}, not float16")
@@ -265,15 +261,15 @@ def crop(entries, tiles, c):
         tifs[entry] = {segment: Path("data/runs", name, f"{name}.tif") for segment, name in names.items()}
     crops = {entry: cut({s: tifffile.imread(tif) for s, tif in paths.items()}, tiles, paths) for entry, paths in tifs.items()}
     for entry, paths in tifs.items():
-        records = [json.loads((tif.parent / "run.json").read_text()) for tif in paths.values()]
+        runs = [records.read_run(tif.parent / "run.json") for tif in paths.values()]
         write_stage(c.out / board.key("villa", entry), np.stack(crops[entry]) / 255, {
             "model": "villa hybrid_3d2d",
             "checkpoint": [run.checkpoint(*p) for p in board.parse(entry)[0]],
-            "commit": records[0]["villa_commit"],
+            "commit": runs[0]["commit"],
             "input_hash": hashlib.sha256(b"".join(tif.read_bytes() for tif in paths.values())).hexdigest(),
             "options": {"run": entry},
-            "seconds": sum(r["wall_seconds"] for r in records),
-            "cost": sum(r["cost_usd"] for r in records),
+            "seconds": sum(r["seconds"] for r in runs),
+            "cost": sum(r["cost"] for r in runs),
         })
 
 
