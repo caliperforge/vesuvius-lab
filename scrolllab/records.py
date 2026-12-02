@@ -12,7 +12,7 @@ class Run:
     input_hash: str
     options: dict
     seconds: int | float
-    cost: int | float
+    cost: int | float | None
     note: str | None = None
 
 

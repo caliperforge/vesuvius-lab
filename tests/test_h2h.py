@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,9 +14,10 @@ import pytest
 import tifffile
 import zarr
 
-from scrolllab import h2h, holdbacks, records, run, score
+from scrolllab import h2h, holdbacks, models, records, run, score
 from tests import test_holdbacks
 from tests.test_holdbacks import ATTRS, group_files
+from tests.test_models import RESULT, Sdk
 from tests.test_records import RUN
 from tests.test_score import stack, write_group
 
@@ -148,7 +150,8 @@ def contest_b(tmp_path, monkeypatch):
 
 def ask(monkeypatch, answers, *flags):
     stub = Stub(answers)
-    monkeypatch.setattr(h2h, "client", lambda: stub)
+    monkeypatch.setattr(models, "client", lambda: stub)
+    monkeypatch.setattr(models, "FLAG", Path.cwd() / "api_credit_out")
     run_h2h(monkeypatch, "ask", "--price", "5,25", *flags)
     return stub.calls
 
@@ -286,7 +289,7 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
-    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024}
+    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "backend": "api", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024}
     assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.6)
 
 
@@ -314,12 +317,29 @@ def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, mo
     assert line["blocks"] == 59
 
 
-@pytest.mark.parametrize("layers", ["0-3", "1-1", "0-1-2"])
-def test_ask_refuses_layers_past_depth(layers, scan, monkeypatch):
-    monkeypatch.setattr(h2h, "client", lambda: pytest.fail("a refused --layers made a client"))
+@pytest.mark.parametrize("flags", [["--layers", "0-3"], ["--layers", "1-1"], ["--layers", "0-1-2"], ["--backend", "other"]])
+def test_ask_refuses_layers_past_depth_or_unknown_backend(flags, scan, monkeypatch):
+    monkeypatch.setattr(models, "client", lambda: pytest.fail("a refused flag made a client"))
     with pytest.raises(SystemExit):
-        run_h2h(monkeypatch, "ask", "--price", "5,25", "--layers", layers)
+        run_h2h(monkeypatch, "ask", "--price", "5,25", *flags)
     assert not MODEL.exists()
+
+
+@pytest.mark.parametrize("backend, spent", [("sdk", 0), ("auto", 3)])
+def test_sdk_stage_records_no_cost(backend, spent, scan, monkeypatch):
+    def answers(n):
+        if n == spent:
+            raise RuntimeError(f"Your {models.OUT_OF_CREDIT}")
+        return answer(text(GRID.tolist()))
+
+    monkeypatch.setattr(models, "query", Sdk(replace(RESULT, structured_output={"grid": GRID.tolist()})))
+    ask(monkeypatch, answers, "--backend", backend)
+    probs, record = h2h.read_stage(MODEL, 60, 64)
+    assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
+    assert record["cost"] is None
+    assert {k: record["options"][k] for k in ("backend", "subscription", "input_tokens")} == {"backend": "sdk", "subscription": True, "input_tokens": 54000 + 100 * spent}
+    ledger = models.LEDGER.read_text().splitlines() if models.LEDGER.exists() else []
+    assert len(ledger) == spent
 
 
 @pytest.mark.parametrize("contest", ["a", "b"])

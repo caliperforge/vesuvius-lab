@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic",
+    "claude-agent-sdk==0.2.189",
     "huggingface_hub==2.4.0",
     "imagecodecs",
     "modal==1.6.4",

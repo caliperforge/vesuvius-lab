@@ -8,13 +8,12 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-import anthropic
 import imagecodecs
 import numpy as np
 import tifffile
 import zarr
 
-from scrolllab import board, holdbacks, records, run, score
+from scrolllab import board, holdbacks, models, records, run, score
 from scrolllab import crop as hf
 
 
@@ -154,12 +153,6 @@ def cut(arrays, tiles, what):
     return [arrays[t["segment"]][t["y"] : t["y"] + size, t["x"] : t["x"] + size] for t in tiles["tiles"]]
 
 
-def client():
-    lines = (Path.home() / ".config/caliperforge/env").read_text().splitlines()
-    env = {k: v for k, _, v in (line.partition("=") for line in lines)}
-    return anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"])
-
-
 def outline(size, view, shown):
     return (view - size) // 2 * shown // view, size * shown // view
 
@@ -181,55 +174,54 @@ def render(level, tile, a, b, size, view, shown):
     return pngs
 
 
-def read_grid(response):
-    blocks = [b for b in response.content if b.type == "text"]
+def read_grid(answer):
     try:
-        grid = np.asarray(json.loads(blocks[0].text)["grid"], dtype=float)
-    except (IndexError, KeyError, TypeError, ValueError):
+        grid = np.asarray(answer["grid"], dtype=float)
+    except (KeyError, TypeError, ValueError):
         return None
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
 
 
-def ask_tile(api, model, pngs, usage, c):
+def ask_tile(backend, model, price, pngs, usage, c):
     start, square = outline(c.size, c.view, c.shown)
     cell = square // GRID
     prompt = PROMPT.format(shown=c.shown, square=square, start=start, end=start + square - 1, cell=cell, last=cell - 1)
     images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
-    messages = [{"role": "user", "content": [*images, {"type": "text", "text": prompt}]}]
+    content = [*images, {"type": "text", "text": prompt}]
     for _ in range(2):
-        response = api.messages.create(
-            model=model, max_tokens=4096, messages=messages, output_config={"format": {"type": "json_schema", "schema": GRID_SCHEMA}}
-        )
-        usage[0] += response.usage.input_tokens
-        usage[1] += response.usage.output_tokens
-        grid = read_grid(response)
+        answer, used = models.ask(model, content, GRID_SCHEMA, backend=backend, price=price, stage=str(c.out / model))
+        usage["backend"] = used["backend"]
+        usage["input_tokens"] += used["input_tokens"]
+        usage["output_tokens"] += used["output_tokens"]
+        grid = read_grid(answer)
         if grid is not None:
             return grid
     return None
 
 
-def ask(api, model, price, layers, levels, tiles, c):
-    usage, failed, maps, digest = [0, 0], [], [], hashlib.sha256()
+def ask(backend, model, price, layers, levels, tiles, c):
+    usage, failed, maps, digest = {"input_tokens": 0, "output_tokens": 0}, [], [], hashlib.sha256()
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
         pngs = render(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(api, model, pngs, usage, c)
+        grid = ask_tile(backend, model, price, pngs, usage, c)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))
         maps.append(np.repeat(np.repeat(grid, c.size // GRID, 0), c.size // GRID, 1))
     seconds = time.monotonic() - start
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, check=True, capture_output=True, text=True)
+    sdk = usage["backend"] == "sdk"
     write_stage(c.out / model, np.stack(maps), {
         "model": model,
         "checkpoint": model,
         "commit": git.stdout.strip(),
         "input_hash": digest.hexdigest(),
-        "options": {"layers": layers, "price": price, "effort": "medium", "input_tokens": usage[0], "output_tokens": usage[1], "failed": failed, "shown": c.shown},
+        "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown} | ({"subscription": True} if sdk else {}),
         "seconds": seconds,
-        "cost": (usage[0] * price[0] + usage[1] * price[1]) / 1e6,
+        "cost": None if sdk else (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1e6,
     })
 
 
@@ -309,6 +301,7 @@ def main():
     asker.add_argument("--model", default="claude-opus-5-5")
     asker.add_argument("--price", required=True, type=lambda s: [float(v) for v in s.split(",")], help="USD per million input,output tokens")
     asker.add_argument("--layers", type=lambda s: [int(v) for v in s.split("-")])
+    asker.add_argument("--backend", choices=["api", "sdk", "auto"], default="auto")
     args = parser.parse_args()
     c = CONTESTS[args.contest]
     paths = args.sources or c.sources
@@ -324,7 +317,7 @@ def main():
             parser.error(f"--layers {layers} needs A < B <= {d}, the shallowest depth of {', '.join(srcs)}")
         urls = {s: re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/") for s, src in srcs.items()}
         levels = {s: zarr.open_array(f"{url}/2", mode="r") for s, url in urls.items()}
-        ask(client(), args.model, args.price, layers, levels, tiles, c)
+        ask(args.backend, args.model, args.price, layers, levels, tiles, c)
     elif args.command == "crop":
         if args.contest == "b":
             parser.error("villa's model trained on PHerc. 0814, so it has no arm in contest b")
