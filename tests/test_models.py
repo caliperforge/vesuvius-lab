@@ -25,8 +25,9 @@ RESULT = ResultMessage(
 )
 
 
-def response(text):
-    return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
+def response(text, write=None, read=None):
+    usage = SimpleNamespace(input_tokens=1000, output_tokens=200, cache_creation_input_tokens=write, cache_read_input_tokens=read)
+    return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], usage=usage)
 
 
 class Api:
@@ -65,7 +66,8 @@ def test_auto_switches_to_sdk_when_credit_runs_out(stage, monkeypatch, capsys):
     api, sdk = Api(RuntimeError(OUT_OF_CREDIT)), Sdk(SimpleNamespace(), RESULT)
     monkeypatch.setattr(models, "client", lambda: api)
     monkeypatch.setattr(models, "query", sdk)
-    assert ask("auto") == ask("auto") == (ANSWER, {"backend": "sdk", "input_tokens": 900, "output_tokens": 100})
+    used = {"backend": "sdk", "input_tokens": 900, "output_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    assert ask("auto") == ask("auto") == (ANSWER, used)
     assert models.FLAG.exists()
     assert capsys.readouterr().err == f"{OUT_OF_CREDIT}\n"
     assert len(api.calls) == 1
@@ -95,12 +97,13 @@ def test_sdk_answers_as_api_does_and_spends_nothing(stage, monkeypatch):
 
 
 def test_ledger_gains_a_line_per_api_call(stage, monkeypatch):
-    api = Api(response("not json"), response(json.dumps(ANSWER)))
+    api = Api(response("not json"), response(json.dumps(ANSWER), write=400, read=2000))
     monkeypatch.setattr(models, "client", lambda: api)
-    assert ask("api") == (None, {"backend": "api", "input_tokens": 1000, "output_tokens": 200})
-    assert ask("api")[0] == ANSWER
+    used = {"backend": "api", "input_tokens": 1000, "output_tokens": 200, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    assert ask("api") == (None, used)
+    assert ask("api") == (ANSWER, used | {"cache_creation_input_tokens": 400, "cache_read_input_tokens": 2000})
     line = {"date": date.today().isoformat(), "model": "claude-opus-5-5", "tokens": [1000, 200], "cost": 0.01, "stage": STAGE}
-    assert [json.loads(s) for s in models.LEDGER.read_text().splitlines()] == [line, line]
+    assert [json.loads(s) for s in models.LEDGER.read_text().splitlines()] == [line, line | {"cost": 0.0135}]
 
 
 @pytest.mark.parametrize("backend, error", [("api", OUT_OF_CREDIT), ("auto", "Error code: 529 - Overloaded")])

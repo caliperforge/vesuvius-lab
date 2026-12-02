@@ -30,10 +30,12 @@ RECORD = {"model": "villa hybrid_3d2d", "checkpoint": "a.pth", "commit": "abc123
 ARM_C = {"43@75000": ("seed43_step75000", (43,)), "ensemble@75000": ("ensemble_step75000", (42, 43))}
 GRID = np.arange(256).reshape(16, 16) / 255
 MODEL = Path("data/h2h/claude-opus-5-5")
+BANK = {"pherc4-d": (8, 1024, 1024)}
 
 
 def answer(*blocks):
-    return SimpleNamespace(content=list(blocks), usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
+    usage = SimpleNamespace(input_tokens=1000, output_tokens=200, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+    return SimpleNamespace(content=list(blocks), usage=usage)
 
 
 def text(grid):
@@ -86,6 +88,19 @@ def write_masks_b(validation, supervision):
     write_zarr("mask.zarr", validation)
     write_zarr(holdbacks.LABELS / f"{h2h.CONTESTS['b'].segment}_supervision_mask.zarr", supervision)
     return (validation > 0) | (supervision > 0)
+
+
+def write_bank(bucket, scans, listed=()):
+    rng = np.random.default_rng(2)
+    for segment, (slices, *shape) in scans.items():
+        labels = (rng.random(shape) < np.where(np.arange(shape[1]) < shape[1] // 2, 0.3, 0.02)).astype(np.uint8)
+        write_zarr(holdbacks.LABELS / f"{segment}_inklabels.zarr", labels)
+        write_zarr(holdbacks.LABELS / f"{segment}_supervision_mask.zarr", np.ones(shape, np.uint8))
+        write_zarr(f"{segment}_src/2", np.broadcast_to((np.arange(slices) * 16).astype(np.uint8)[:, None, None], (slices, *shape)))
+    for segment in (*scans, *listed):
+        (bucket.root / holdbacks.MASKS / segment).mkdir(parents=True)
+    Path("data/bank").mkdir(parents=True)
+    Path("data/bank/sources.json").write_text(json.dumps({s: {"src": f"{s}_src"} for s in scans}))
 
 
 @pytest.fixture
@@ -296,7 +311,10 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
     assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call))).hexdigest()
-    assert record["options"] == {"layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "backend": "api", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024, "modes": ["flat"], "view": 256}
+    assert record["options"] == {
+        "layers": [0, 2], "price": [5.0, 25.0], "effort": "medium", "backend": "api", "input_tokens": 60000, "output_tokens": 12000, "failed": [], "shown": 1024,
+        "modes": ["flat"], "view": 256, "examples": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_cost": 0.0,
+    }
     assert (record["model"], record["checkpoint"], record["cost"]) == ("claude-opus-5-5", "claude-opus-5-5", 0.6)
 
 
@@ -324,6 +342,31 @@ def test_ask_records_modes_and_view(flags, shapes, square, options, scan, monkey
     assert [imagecodecs.png_decode(png).shape for png in images(calls[0])] == shapes
     _, record = h2h.read_stage(MODEL, 60, 64)
     assert {k: record["options"][k] for k in options} == options
+
+
+def test_bank_prefix_opens_every_request(scan, bucket, monkeypatch):
+    write_bank(bucket, BANK, listed=SHAPES)
+
+    def cached(n):
+        reply = answer(text(GRID.tolist()))
+        reply.usage.cache_creation_input_tokens, reply.usage.cache_read_input_tokens = (500, 0) if n == 0 else (0, 500)
+        return reply
+
+    calls = ask(monkeypatch, cached, "--examples", "10")
+    manifest = json.loads((MODEL / "bank.json").read_text())
+    k = len(manifest["sha256"])
+    assert (manifest["examples"], manifest["segments"], k) == (10, list(BANK), 1)
+    for call in calls:
+        content = call["messages"][0]["content"]
+        assert [hashlib.sha256(png).hexdigest() for png in images(call)[:k]] == manifest["sha256"]
+        assert content[k] == {"type": "text", "text": h2h.BANK.format(k=k, n=10, size=64, view=256, grid=16), "cache_control": {"type": "ephemeral"}}
+        assert [b["type"] for b in content[k + 1 :]] == ["image"] * 4 + ["text"]
+    _, record = h2h.read_stage(MODEL, 60, 64)
+    assert record["input_hash"] == hashlib.sha256(b"".join(png for call in calls for png in images(call)[k:])).hexdigest()
+    cache = {"examples": 10, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 29500}
+    assert {key: record["options"][key] for key in cache} == cache
+    assert record["options"]["cache_cost"] == pytest.approx((500 * 1.25 + 29500 * 0.1) * 5 / 1e6)
+    assert record["cost"] == pytest.approx(0.6 + record["options"]["cache_cost"])
 
 
 @pytest.mark.parametrize(

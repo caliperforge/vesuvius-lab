@@ -114,7 +114,7 @@ def check(arrays):
         raise ValueError(f"{len(arrays)} images is more than 20, so no side may pass 3000 px")
 
 
-def images(level, tile, a, b, size, view, shown, modes):
+def arrays(level, tile, a, b, size, view, shown, modes):
     pooled, m = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max
     build = {
         "flat": lambda: flat(pooled, size, shown, m),
@@ -122,9 +122,13 @@ def images(level, tile, a, b, size, view, shown, modes):
         "sheet": lambda: [sheet(pooled, size, shown, m, a, "rgb" in modes)],
         "stats": lambda: maps(pooled, size, shown, m),
     }
-    arrays = [image for mode in MODES if mode in modes for image in build[mode]()]
-    check(arrays)
-    return [imagecodecs.png_encode(image) for image in arrays]
+    return [image for mode in MODES if mode in modes for image in build[mode]()]
+
+
+def images(level, tile, a, b, size, view, shown, modes):
+    views = arrays(level, tile, a, b, size, view, shown, modes)
+    check(views)
+    return [imagecodecs.png_encode(image) for image in views]
 
 
 def describe(modes, a, b, size, view, shown):

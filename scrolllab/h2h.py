@@ -12,7 +12,7 @@ import numpy as np
 import tifffile
 import zarr
 
-from scrolllab import board, holdbacks, models, records, render, run, score
+from scrolllab import bank, board, holdbacks, models, records, render, run, score
 from scrolllab import crop as hf
 
 
@@ -56,6 +56,11 @@ PROMPT = (
     " Give the probability of ink in each {cell} x {cell} pixel cell of that square:"
     " grid[i][j] covers its rows {cell}i-{cell}i+{last} and columns {cell}j-{cell}j+{last}."
 )
+BANK = (
+    "The first {k} images are a bank of {n} labelled examples from other segments: numbered panels, each one {size} x {size} square"
+    " shown as the views described below at {view} px, with its true ink grid to its right as a {grid} x {grid} heat map from dark"
+    " purple (no ink) to yellow (all ink)."
+)
 
 
 def merge(paths):
@@ -86,6 +91,21 @@ def read_sources(paths, c):
             mask = (mask > 0) | (supervision > 0)
         arrays[segment] = labels, mask
     return arrays
+
+
+def read_bank(srcs, layers):
+    arrays, shallow = {}, []
+    for segment, src in srcs.items():
+        if board.depth(src) < layers[1]:
+            shallow.append(segment)
+            continue
+        labels_path, mask_path = (holdbacks.LABELS / f"{segment}_{name}.zarr" for name in ("inklabels", "supervision_mask"))
+        fetch(segment, labels_path)
+        fetch(segment, mask_path)
+        labels, channel = score.read_zarr(labels_path)
+        mask = score.read_zarr(mask_path, channel)[0]
+        arrays[segment] = labels, mask
+    return arrays, shallow
 
 
 def candidates(mask, c):
@@ -159,32 +179,73 @@ def read_grid(answer):
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
 
 
-def ask_tile(backend, model, price, pngs, described, usage, c):
+def open_levels(srcs):
+    urls = {s: re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/") for s, src in srcs.items()}
+    return {s: zarr.open_array(f"{url}/2", mode="r") for s, url in urls.items()}
+
+
+def truth(labels, tile, size):
+    k = size // GRID
+    return (labels[tile["y"] : tile["y"] + size, tile["x"] : tile["x"] + size] > 0).reshape(GRID, k, GRID, k).mean((1, 3))
+
+
+def build_bank(out, layers, c, modes, examples, budget, seed, srcs, sealed):
+    sources, shallow = read_bank(srcs, layers)
+    levels = open_levels({s: srcs[s] for s in sources})
+
+    def views(level, tile, shown):
+        return render.arrays(level, tile, *layers, size=c.size, view=c.view, shown=shown, modes=modes)
+
+    if examples == "max":
+        probe, at = np.zeros((4 * layers[1], c.view, c.view), np.uint8), {"y": 0, "x": 0}
+        panel = bank.panel(views(probe, at, c.view), np.zeros((GRID, GRID)), 1)
+        per_group, min_group = bank.most(budget, panel.shape, sum(bank.tokens(a.shape) for a in views(probe, at, c.shown))) // 2, 0
+    else:
+        per_group = min_group = int(examples) // 2
+    tiles = bank.order(pick(sources, seed, c._replace(per_group=per_group, min_group=min_group)), SPLIT)
+    bank.refuse(tiles, sealed)
+    panels = [bank.panel(views(levels[t["segment"]], t, c.view), truth(sources[t["segment"]][0], t, c.size), i + 1) for i, t in enumerate(tiles)]
+    pngs = bank.pack(panels)
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = {"seed": seed, "examples": len(tiles), "segments": sorted(sources), "shallow": shallow, "tiles": tiles}
+    (out / "bank.json").write_text(json.dumps(manifest | {"sha256": [hashlib.sha256(p).hexdigest() for p in pngs]}))
+    return pngs, tiles
+
+
+def blocks(pngs):
+    return [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
+
+
+def ask_tile(backend, model, price, prefix, pngs, described, usage, c):
     start, square = render.outline(c.size, c.view, c.shown)
     cell = square // GRID
     prompt = PROMPT.format(images=described, square=square, start=start, end=start + square - 1, cell=cell, last=cell - 1)
-    images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
-    content = [*images, {"type": "text", "text": prompt}]
+    content = [*prefix, *blocks(pngs), {"type": "text", "text": prompt}]
     for _ in range(2):
         answer, used = models.ask(model, content, GRID_SCHEMA, backend=backend, price=price, stage=str(c.out / model))
-        usage["backend"] = used["backend"]
-        usage["input_tokens"] += used["input_tokens"]
-        usage["output_tokens"] += used["output_tokens"]
+        usage["backend"] = used.pop("backend")
+        for key, tokens in used.items():
+            usage[key] += tokens
         grid = read_grid(answer)
         if grid is not None:
             return grid
     return None
 
 
-def ask(backend, model, price, layers, levels, tiles, c, modes):
-    usage, failed, maps, digest = {"input_tokens": 0, "output_tokens": 0}, [], [], hashlib.sha256()
+def ask(backend, model, price, layers, levels, tiles, c, modes, examples, budget, seed, srcs, sealed):
+    usage, failed, maps, digest = {key: 0 for key in ("input_tokens", "output_tokens", *models.CACHE)}, [], [], hashlib.sha256()
     described = render.describe(modes, *layers, size=c.size, view=c.view, shown=c.shown)
+    prefix, shown = [], []
+    if examples != "0":
+        sheets, shown = build_bank(c.out / model, layers, c, modes, examples, budget, seed, srcs, sealed)
+        text = BANK.format(k=len(sheets), n=len(shown), size=c.size, view=c.view, grid=GRID)
+        prefix = [*blocks(sheets), {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
         pngs = render.images(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown, modes=modes)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(backend, model, price, pngs, described, usage, c)
+        grid = ask_tile(backend, model, price, prefix, pngs, described, usage, c)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))
@@ -192,14 +253,17 @@ def ask(backend, model, price, layers, levels, tiles, c, modes):
     seconds = time.monotonic() - start
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, check=True, capture_output=True, text=True)
     sdk = usage["backend"] == "sdk"
+    cache = None if sdk else (usage["cache_creation_input_tokens"] * 1.25 + usage["cache_read_input_tokens"] * 0.1) * price[0] / 1e6
     write_stage(c.out / model, np.stack(maps), {
         "model": model,
         "checkpoint": model,
         "commit": git.stdout.strip(),
         "input_hash": digest.hexdigest(),
-        "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown, "modes": modes, "view": c.view} | ({"subscription": True} if sdk else {}),
+        "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown, "modes": modes, "view": c.view}
+        | {"examples": len(shown), "cache_cost": cache}
+        | ({"subscription": True} if sdk else {}),
         "seconds": seconds,
-        "cost": None if sdk else (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1e6,
+        "cost": None if cache is None else (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1e6 + cache,
     })
 
 
@@ -283,6 +347,10 @@ def main():
     for mode in render.FLAGS:
         asker.add_argument(f"--{mode}", action="append_const", const=mode, dest="modes")
     asker.add_argument("--view", type=int)
+    asker.add_argument("--examples", choices=["0", "10", "50", "200", "max"], default="0")
+    asker.add_argument("--budget", type=int, default=400000)
+    asker.add_argument("--seed", type=int, default=0)
+    asker.add_argument("--bank-sources", type=Path, default=Path("data/bank/sources.json"))
     args = parser.parse_args()
     c = CONTESTS[args.contest]
     paths = args.sources or c.sources
@@ -305,9 +373,9 @@ def main():
         if layers[1] - layers[0] < 2 and {"stats", "xsec"} & set(modes):
             parser.error(f"--stats and --xsec need at least 2 layers, got --layers {layers}")
         c = c._replace(view=view, shown=view * max(1, c.shown // view))
-        urls = {s: re.sub(r"^s3://([^/]+)/", r"https://\1.s3.amazonaws.com/", src).rstrip("/") for s, src in srcs.items()}
-        levels = {s: zarr.open_array(f"{url}/2", mode="r") for s, url in urls.items()}
-        ask(args.backend, args.model, args.price, layers, levels, tiles, c, modes)
+        sealed = set(sources) if c.segment is None else {c.segment}
+        bank_srcs = {} if args.examples == "0" else bank.segments(json.loads(args.bank_sources.read_text()), sealed)
+        ask(args.backend, args.model, args.price, layers, open_levels(srcs), tiles, c, modes, args.examples, args.budget, args.seed, bank_srcs, sealed)
     elif args.command == "crop":
         if args.contest == "b":
             parser.error("villa's model trained on PHerc. 0814, so it has no arm in contest b")
