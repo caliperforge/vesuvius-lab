@@ -28,6 +28,21 @@ def corrupt_level(path):
     return data, chunk, good
 
 
+def raw_level(path, filters=None):
+    path.mkdir()
+    (path / ".zarray").write_text(json.dumps({
+        "zarr_format": 2, "shape": [4, 32, 32], "chunks": [4, 16, 16], "dtype": "|u1", "compressor": None,
+        "fill_value": 0, "order": "C", "filters": filters, "dimension_separator": ".",
+    }))
+    data = np.arange(4 * 32 * 32, dtype=np.uint8).reshape(4, 32, 32)
+    for y in range(2):
+        for x in range(2):
+            (path / f"0.{y}.{x}").write_bytes(data[:, y * 16:(y + 1) * 16, x * 16:(x + 1) * 16].tobytes())
+    chunk = path / "0.1.0"
+    chunk.write_bytes(chunk.read_bytes()[:-1])
+    return chunk
+
+
 def stub_cp(monkeypatch, payload):
     calls = []
 
@@ -66,6 +81,17 @@ def test_bad_returns_only_truncated_chunk_through_32_workers(tmp_path, monkeypat
     monkeypatch.setattr(modal_app, "ThreadPoolExecutor", spy)
     assert modal_app._bad(tmp_path / "2") == [chunk]
     assert workers == [32]
+
+
+def test_bad_returns_only_truncated_raw_chunk(tmp_path):
+    chunk = raw_level(tmp_path / "2")
+    assert modal_app._bad(tmp_path / "2") == [chunk]
+
+
+def test_bad_refuses_zarray_with_filters(tmp_path):
+    raw_level(tmp_path / "2", [{"id": "delta", "dtype": "|u1"}])
+    with pytest.raises(ValueError, match=re.escape(str(tmp_path / "2" / ".zarray"))):
+        modal_app._bad(tmp_path / "2")
 
 
 def test_train_fetches_all_segments_in_one_starmap_before_tiny_run(tmp_path, monkeypatch):
