@@ -26,14 +26,15 @@ class Contest(NamedTuple):
     cover: float
     union: bool
     size: int
+    view: int
     shown: int
     min_group: int
     sources: tuple[Path, ...]
 
 
 CONTESTS = {
-    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 30, 0.75, False, 64, 128, 30, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
-    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 64, 256, 30, (Path("data/holdbacks.json"),)),
+    "a": Contest(None, Path("data/h2h"), Path("results/h2h.json"), 30, 0.75, False, 64, 256, 128, 30, (Path("data/holdbacks.json"), Path("data/h2h/sources.json"))),
+    "b": Contest("pherc0814-46527", Path("data/h2h_b"), Path("results/h2h_b.json"), 30, 0.75, True, 64, 256, 256, 30, (Path("data/holdbacks.json"),)),
 }
 STRIDE = 64
 SPLIT = 0.10
@@ -45,6 +46,7 @@ GRID_SCHEMA = {
     "properties": {
         "grid": {
             "type": "array",
+            "description": f"Ink probabilities for the outlined square only: {GRID} rows of {GRID} cells.",
             "minItems": GRID,
             "maxItems": GRID,
             "items": {
@@ -59,9 +61,11 @@ GRID_SCHEMA = {
     "additionalProperties": False,
 }
 PROMPT = (
-    "The 4 images are one {size} x {size} tile of a flattened papyrus scroll surface from a CT scan: first the mean over the"
+    "The 4 images are one {shown} x {shown} view of a flattened papyrus scroll surface from a CT scan: first the mean over the"
     " depth window, then single slices a quarter, a half and three quarters of the way through it."
-    " Give the probability of ink in each {cell} x {cell} pixel cell: grid[i][j] covers rows {cell}i-{cell}i+{last} and columns {cell}j-{cell}j+{last}."
+    " Score only the outlined {square} x {square} square at rows and columns {start}-{end}; the rest of the view is context."
+    " Give the probability of ink in each {cell} x {cell} pixel cell of that square:"
+    " grid[i][j] covers its rows {cell}i-{cell}i+{last} and columns {cell}j-{cell}j+{last}."
 )
 
 
@@ -164,11 +168,25 @@ def client():
     return anthropic.Anthropic(api_key=env["ANTHROPIC_API_KEY"])
 
 
-def render(level, tile, a, b, size, shown):
-    y, x = tile["y"], tile["x"]
-    pooled = np.asarray(level[4 * a : 4 * b, y : y + size, x : x + size]).reshape(b - a, 4, size, size).mean(1)
-    views = [np.repeat(np.repeat(v, shown // size, 0), shown // size, 1) for v in (pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3)))]
-    return [imagecodecs.png_encode(np.rint(v / np.iinfo(level.dtype).max * 255).astype(np.uint8)) for v in views]
+def outline(size, view, shown):
+    return (view - size) // 2 * shown // view, size * shown // view
+
+
+def render(level, tile, a, b, size, view, shown):
+    o, (h, w) = (view - size) // 2, level.shape[1:]
+    y, x = tile["y"] - o, tile["x"] - o
+    y0, y1, x0, x1 = max(y, 0), min(y + view, h), max(x, 0), min(x + view, w)
+    pooled = np.asarray(level[4 * a : 4 * b, y0:y1, x0:x1]).reshape(b - a, 4, y1 - y0, x1 - x0).mean(1)
+    pooled = np.pad(pooled, ((0, 0), (y0 - y, y + view - y1), (x0 - x, x + view - x1)), constant_values=np.iinfo(level.dtype).max / 2)
+    idx = np.arange(shown) * view // shown
+    start, square = outline(size, view, shown)
+    lo, hi = start - 1, start + square
+    pngs = []
+    for v in (pooled.mean(0), *(pooled[(b - a) * k // 4] for k in (1, 2, 3))):
+        image = np.rint(v[np.ix_(idx, idx)] / np.iinfo(level.dtype).max * 255).astype(np.uint8)
+        image[[lo, hi], lo : hi + 1] = image[lo : hi + 1, [lo, hi]] = 255
+        pngs.append(imagecodecs.png_encode(image))
+    return pngs
 
 
 def read_grid(response):
@@ -180,10 +198,12 @@ def read_grid(response):
     return grid if grid.shape == (GRID, GRID) and ((grid >= 0) & (grid <= 1)).all() else None
 
 
-def ask_tile(api, model, pngs, usage, size):
-    cell = size // GRID
+def ask_tile(api, model, pngs, usage, c):
+    start, square = outline(c.size, c.view, c.shown)
+    cell = square // GRID
+    prompt = PROMPT.format(shown=c.shown, square=square, start=start, end=start + square - 1, cell=cell, last=cell - 1)
     images = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(p).decode()}} for p in pngs]
-    messages = [{"role": "user", "content": [*images, {"type": "text", "text": PROMPT.format(size=size, cell=cell, last=cell - 1)}]}]
+    messages = [{"role": "user", "content": [*images, {"type": "text", "text": prompt}]}]
     for _ in range(2):
         response = api.messages.create(
             model=model, max_tokens=4096, messages=messages, output_config={"format": {"type": "json_schema", "schema": GRID_SCHEMA}}
@@ -200,10 +220,10 @@ def ask(api, model, price, layers, levels, tiles, c):
     usage, failed, maps, digest = [0, 0], [], [], hashlib.sha256()
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
-        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size, shown=c.shown)
+        pngs = render(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown)
         for png in pngs:
             digest.update(png)
-        grid = ask_tile(api, model, pngs, usage, c.shown)
+        grid = ask_tile(api, model, pngs, usage, c)
         if grid is None:
             failed.append(i)
             grid = np.zeros((GRID, GRID))

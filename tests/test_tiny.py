@@ -7,7 +7,7 @@ import pytest
 from scrolllab import crop, h2h, score, tiny
 
 SHAPE = (256, 512)
-TILES = {"shape": list(SHAPE), "size": 64, "tiles": [{"y": y, "x": x} for y in range(0, SHAPE[0], 64) for x in range(0, SHAPE[1], 64)]}
+TILES = {"shape": list(SHAPE), "size": 64, "view": 256, "tiles": [{"y": y, "x": x} for y in range(0, SHAPE[0], 64) for x in range(0, SHAPE[1], 64)]}
 SEGMENT = "phercparis4-w07"
 NAMES = (f"{SEGMENT}_inklabels.zarr", f"{SEGMENT}_supervision_mask.zarr")
 REMOTE = f"ink_9um/labels/aligned-scrollprizeorg-21slices/{SEGMENT}"
@@ -46,6 +46,18 @@ def test_prediction_parses_as_stage_contract(predicted, tmp_path):
     assert np.array_equal(h2h.read_stage(tmp_path, 32, 64)[0], probs)
     with pytest.raises(ValueError, match=r"has \(h, w\) \(256, 500\), not tiles.json's \(256, 512\)"):
         tiny.predict(net, volume[:, :, :500], TILES, "cpu")
+
+
+def test_slabs_are_view_sized_centred_and_padded():
+    volume, _ = planted(0)
+    view, o = TILES["view"], (TILES["view"] - TILES["size"]) // 2
+    padded = np.pad(tiny.slab(volume), ((0, 0), (o, view), (o, view)), constant_values=0.5)
+    slabs = tiny.slabs(volume, TILES)
+    assert len(slabs) == len(TILES["tiles"])
+    for s, t in zip(slabs, TILES["tiles"]):
+        assert s.shape == (tiny.DEPTH, view, view)
+        assert np.array_equal(s, padded[:, t["y"] : t["y"] + view, t["x"] : t["x"] + view])
+    assert (slabs[0][:, :o, :o] == 0.5).all()
 
 
 @pytest.mark.parametrize("segment", tiny.HELD_OUT)

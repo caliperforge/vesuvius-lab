@@ -69,18 +69,24 @@ def train(data, steps, seconds, seed, device):
 def slabs(volume, tiles):
     if list(volume.shape[1:]) != tiles["shape"]:
         raise ValueError(f"volume has (h, w) {tuple(volume.shape[1:])}, not tiles.json's {tuple(tiles['shape'])}")
-    size = tiles["size"]
-    return [slab(volume[:, t["y"] : t["y"] + size, t["x"] : t["x"] + size]) for t in tiles["tiles"]]
+    view, (h, w) = tiles["view"], volume.shape[1:]
+    o = (view - tiles["size"]) // 2
+    out = []
+    for t in tiles["tiles"]:
+        y, x = t["y"] - o, t["x"] - o
+        y0, y1, x0, x1 = max(y, 0), min(y + view, h), max(x, 0), min(x + view, w)
+        pad = ((0, 0), (y0 - y, y + view - y1), (x0 - x, x + view - x1))
+        out.append(np.pad(slab(volume[:, y0:y1, x0:x1]), pad, constant_values=0.5))
+    return out
 
 
 def predict(net, volume, tiles, device):
-    k = tiles["size"] // WINDOW
+    size = tiles["size"]
+    o = (tiles["view"] - size) // 2
     probs = []
     with torch.inference_mode():
         for s in slabs(volume, tiles):
-            windows = torch.as_tensor(s, device=device).reshape(DEPTH, k, WINDOW, k, WINDOW).permute(1, 3, 0, 2, 4)
-            logits = net(windows.reshape(k * k, 1, DEPTH, WINDOW, WINDOW))
-            probs.append(torch.sigmoid(logits).reshape(k, k, WINDOW, WINDOW).permute(0, 2, 1, 3).reshape(k * WINDOW, k * WINDOW))
+            probs.append(torch.sigmoid(net(torch.as_tensor(s, device=device)[None, None])[0])[o : o + size, o : o + size])
     return torch.stack(probs).cpu().numpy().astype(np.float16)
 
 

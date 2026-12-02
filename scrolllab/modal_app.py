@@ -150,7 +150,7 @@ def main(
         sources = json.loads(Path("data/holdbacks.json").read_text())
         srcs = dict(pair.split("=", 1) for pair in train.split(","))
         tiny.check(list(srcs))
-        tiles = json.loads((c.out / "tiles.json").read_text())
+        tiles = json.loads((c.out / "tiles.json").read_text()) | {"view": c.view}
         commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         for seg, s in [*srcs.items(), (c.segment, sources[c.segment]["src"])]:
             fetch.remote(seg, *run.sync(seg, s), ())

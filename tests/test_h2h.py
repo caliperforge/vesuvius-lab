@@ -272,9 +272,14 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
         assert "tools" not in call and "tool_choice" not in call
         prompt = call["messages"][0]["content"][-1]
         assert prompt["type"] == "text"
-        assert "one 128 x 128 tile" in prompt["text"] and "grid[i][j] covers rows 8i-8i+7 and columns 8j-8j+7." in prompt["text"]
-        views = SCANS[tile["segment"]][2]
-        assert [imagecodecs.png_decode(png).tolist() for png in images(call)] == [np.full((128, 128), v).tolist() for v in views]
+        assert "one 128 x 128 view" in prompt["text"]
+        assert "outlined 32 x 32 square at rows and columns 48-79;" in prompt["text"]
+        assert "grid[i][j] covers its rows 2i-2i+1 and columns 2j-2j+1." in prompt["text"]
+        for png, v in zip(images(call), SCANS[tile["segment"]][2], strict=True):
+            image = imagecodecs.png_decode(png)
+            assert image.shape == (128, 128)
+            assert (image[48:80, 48:80] == v).all()
+            assert (image[[47, 80], 47:81] == 255).all() and (image[47:81, [47, 80]] == 255).all()
     probs, record = h2h.read_stage(MODEL, 60, 64)
     assert np.array_equal(probs, np.broadcast_to(np.repeat(np.repeat(GRID, 4, 0), 4, 1).astype(np.float16), probs.shape))
     assert re.fullmatch(r"[0-9a-f]{40}", record["commit"])
@@ -316,15 +321,19 @@ def test_ask_refuses_layers_past_depth(layers, scan, monkeypatch):
 
 
 @pytest.mark.parametrize("contest", ["a", "b"])
-def test_render_scales_tile_to_shown_size_for_each_contest(contest):
+def test_render_shows_padded_view_centred_on_tile_with_outline(contest):
     c = h2h.CONTESTS[contest]
-    level = np.random.default_rng(0).integers(0, 256, (16, 192, 192), np.uint8)
-    tile = {"y": 64, "x": 128}
-    pooled = [imagecodecs.png_decode(png) for png in h2h.render(level, tile, 0, 4, c.size, c.size)]
-    shown = [imagecodecs.png_decode(png) for png in h2h.render(level, tile, 0, 4, c.size, c.shown)]
-    r = c.shown // c.size
+    level = np.random.default_rng(0).integers(0, 16, (16, 192, 192), np.uint8) * 16
+    o, r = (c.view - c.size) // 2, c.view // c.shown
+    pooled = level.reshape(4, 4, 192, 192).mean(1)
+    padded = np.pad(np.stack([pooled.mean(0), *pooled[1:]]), ((0, 0), (o, c.view), (o, c.view)), constant_values=128)
+    expected = padded[:, 64 : 64 + c.view : r, 128 : 128 + c.view : r].astype(np.uint8)
+    lo, hi = o // r - 1, (o + c.size) // r
+    expected[:, [lo, hi], lo : hi + 1] = expected[:, lo : hi + 1, [lo, hi]] = 255
+    shown = [imagecodecs.png_decode(png) for png in h2h.render(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown)]
     assert [v.shape for v in shown] == [(c.shown, c.shown)] * 4
-    assert all(np.array_equal(big, np.repeat(np.repeat(small, r, 0), r, 1)) for small, big in zip(pooled, shown))
+    assert np.array_equal(np.stack(shown), expected)
+    assert (expected[:, 0] == 128).all() and (expected[:, -1] == 128).all() and (expected[:, :, -1] == 128).all()
 
 
 def test_missing_labels_and_mask_fetched_once(labels, bucket, monkeypatch):
