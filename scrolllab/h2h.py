@@ -12,7 +12,17 @@ import numpy as np
 import tifffile
 import zarr
 
-from scrolllab import bank, board, holdbacks, models, records, render, run, score
+from scrolllab import (
+    bank,
+    board,
+    holdbacks,
+    models,
+    records,
+    render,
+    run,
+    score,
+    train_villa,
+)
 from scrolllab import crop as hf
 
 
@@ -296,15 +306,41 @@ def crop(entries, tiles, c):
     crops = {entry: cut({s: tifffile.imread(tif) for s, tif in paths.items()}, tiles, paths) for entry, paths in tifs.items()}
     for entry, paths in tifs.items():
         runs = [records.read_run(tif.parent / "run.json") for tif in paths.values()]
+        pairs = board.parse(entry)[0]
+        options = {"run": entry}
+        if pairs[0][0] == run.TRAINED:
+            train = json.loads(Path("data/villa_no0814/train.json").read_text())
+            options |= {
+                "segments": train["segments"],
+                "gpu_hours": train["seconds"] / 3600,
+                "train_cost": train["cost"],
+                "checkpoint_sha256": runs[0]["options"]["checkpoint_sha256"],
+            }
         write_stage(c.out / board.key("villa", entry), np.stack(crops[entry]) / 255, {
             "model": "villa hybrid_3d2d",
-            "checkpoint": [run.checkpoint(*p) for p in board.parse(entry)[0]],
+            "checkpoint": [run.checkpoint(*p) for p in pairs],
             "commit": runs[0]["commit"],
             "input_hash": hashlib.sha256(b"".join(tif.read_bytes() for tif in paths.values())).hexdigest(),
-            "options": {"run": entry},
+            "options": options,
             "seconds": sum(r["seconds"] for r in runs),
             "cost": sum(r["cost"] for r in runs),
         })
+
+
+def pick_checkpoint(steps, seed, srcs):
+    held = train_villa.split(train_villa.segments(srcs), seed)
+    sources = {}
+    for s in held:
+        labels, mask = (holdbacks.LABELS / f"{s}_{name}.zarr" for name in ("inklabels", "supervision_mask"))
+        fetch(s, labels)
+        fetch(s, mask)
+        sources[s] = {"src": srcs[s]["src"], "labels": labels, "mask": mask}
+
+    def auc(k, s):
+        return board.infer_and_score(s, f"{run.TRAINED}@{k}", sources[s])["auc"]
+
+    step, aucs = train_villa.choose(steps, held, auc)
+    print(json.dumps({"step": step, "held": held, "auc": aucs}))
 
 
 def score_arms(tiles, sources, seed, c):
@@ -351,6 +387,10 @@ def main():
     asker.add_argument("--budget", type=int, default=400000)
     asker.add_argument("--seed", type=int, default=0)
     asker.add_argument("--bank-sources", type=Path, default=Path("data/bank/sources.json"))
+    checker = commands.add_parser("checkpoint")
+    checker.add_argument("--steps", required=True, type=lambda s: [int(v) for v in s.split(",")])
+    checker.add_argument("--seed", type=int, default=0)
+    checker.add_argument("--bank-sources", type=Path, default=Path("data/bank/sources.json"))
     args = parser.parse_args()
     c = CONTESTS[args.contest]
     paths = args.sources or c.sources
@@ -379,9 +419,12 @@ def main():
         bank_srcs = {} if args.examples == "0" else bank.segments(json.loads(args.bank_sources.read_text()), sealed)
         ask(args.backend, args.model, args.price, layers, open_levels(srcs), tiles, c, modes, args.examples, args.budget, args.seed, bank_srcs, sealed)
     elif args.command == "crop":
-        if args.contest == "b":
-            parser.error("villa's model trained on PHerc. 0814, so it has no arm in contest b")
-        crop(re.split(r",(?![^()]*\))", args.runs), read_tiles(c), c)
+        entries = re.split(r",(?![^()]*\))", args.runs)
+        if args.contest == "b" and any(board.parse(e)[0][0][0] != run.TRAINED for e in entries):
+            parser.error(f"villa's published checkpoints trained on PHerc. 0814, so contest b takes only {run.TRAINED}@<step>")
+        crop(entries, read_tiles(c), c)
+    elif args.command == "checkpoint":
+        pick_checkpoint(args.steps, args.seed, json.loads(args.bank_sources.read_text()))
     elif args.command == "score" and args.table:
         print(table(json.loads(c.results.read_text())))
     elif args.command == "tiles":

@@ -12,7 +12,7 @@ from scrolllab import records, run
 RESULTS = Path("results/board.jsonl")
 HOLDBACKS = ("pherc1667-w029", "pherc0814-46527")
 PAIR = r"\d+@\d+"
-RUN = re.compile(rf"(?:(\d+|ensemble)@(\d+)|ens\(({PAIR}(?:,{PAIR})+)\))(\+tta)?(?:\+layers=(\d+)-(\d+))?")
+RUN = re.compile(rf"(?:(\d+|ensemble|{run.TRAINED})@(\d+)|ens\(({PAIR}(?:,{PAIR})+)\))(\+tta)?(?:\+layers=(\d+)-(\d+))?")
 FIELDS = ("segment", "run", "villa_commit", "card", "wall_seconds", "cost_usd", "balanced_accuracy", "auc")
 RANGES = ("bacc_lo", "bacc_hi", "auc_lo", "auc_hi", "blocks")
 SCORES = {"balanced_accuracy": "bacc", "auc": "auc"}
@@ -27,6 +27,8 @@ def parse(entry):
         pairs, flags = tuple((int(s), int(t)) for s, t in re.findall(r"(\d+)@(\d+)", ens)), ["--ens", ens]
     elif seed == "ensemble":
         pairs, flags = ((42, int(step)), (43, int(step))), ["--step", step, "--ensemble"]
+    elif seed == run.TRAINED:
+        pairs, flags = ((run.TRAINED, int(step)),), ["--step", step, "--trained"]
     else:
         pairs, flags = ((int(seed), int(step)),), ["--step", step, "--seed", seed]
     layers = (int(a), int(b)) if a else None

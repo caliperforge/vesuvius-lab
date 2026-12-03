@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import zarr
 
-from scrolllab import chunks, h2h, modal_app
+from scrolllab import chunks, h2h, modal_app, run
 
 SOURCE = "s3://bkt/SEG.zarr/2/"
 
@@ -176,6 +176,21 @@ def test_train_skips_training_when_checkpoint_exists(tmp_path, monkeypatch):
     assert calls == [[("pherc0814-46527", "s3://bkt/c.zarr/2/", "/vol/pherc0814-46527/pherc0814-46527.zarr/2", ())]]
     assert events == ["fetch", "tiny_run"]
     assert runs[0][-1] == 1200
+
+
+def test_villa_full_writes_train_json(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data/bank").mkdir(parents=True)
+    srcs = {s: {"src": f"s3://bkt/{s}.zarr"} for s in ("pherc1667-b", "pherc0814-46527", "pherc0139-a")}
+    (tmp_path / "data/bank/sources.json").write_text(json.dumps(srcs))
+    trained = []
+    monkeypatch.setattr(modal_app, "fetch", SimpleNamespace(starmap=list))
+    monkeypatch.setattr(modal_app, "villa_train", SimpleNamespace(remote=lambda segs, dry: trained.append((segs, dry)) or 7200.0))
+    modal_app.main(villa="full")
+    assert trained == [(["pherc0139-a", "pherc1667-b"], False)]
+    assert json.loads((tmp_path / "data/villa_no0814/train.json").read_text()) == {
+        "segments": ["pherc0139-a", "pherc1667-b"], "seconds": 7200.0, "cost": run.cost("T4", 7200.0),
+    }
 
 
 def test_follow_commits_after_each_new_or_rewritten_checkpoint_and_raises_on_nonzero_exit(tmp_path, monkeypatch):

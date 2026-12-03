@@ -4,6 +4,7 @@ W035 = (
     "surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/"
 )
 PRICES = {"T4": 0.000164, "L4": 0.000222, "A10": 0.000306, "H100": 0.001097}
+TRAINED = "no0814"
 
 
 def input_path(segment="w035"):
@@ -19,13 +20,15 @@ def sync(segment, src):
 
 
 def checkpoint(seed, step):
+    if seed == TRAINED:
+        return f"/vol/villa_no0814/full/ckpt_{step:06d}.pth"
     return f"/vol/checkpoints/ink_9um/hybrid_3d2d-seed{seed}/step-{step:06d}.pth"
 
 
 def name(pairs, segment="w035", tta=False, layers=None):
     (seed, step), *rest = pairs
     if not rest:
-        base = f"seed{seed}_step{step}"
+        base = f"{TRAINED}_step{step}" if seed == TRAINED else f"seed{seed}_step{step}"
     elif pairs == ((42, step), (43, step)):
         base = f"ensemble_step{step}"
     else:

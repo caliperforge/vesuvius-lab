@@ -1,5 +1,7 @@
 import json
 import math
+import random
+import statistics
 import time
 from pathlib import Path
 
@@ -7,10 +9,22 @@ from scrolllab import run
 
 EXCLUDED = "pherc0814-46527"
 KEYED = ("sampling_physical_segment_keys", "sampling_representation_keys")
+SHARE = 0.10
 
 
 def segments(sources):
     return sorted(s for s in sources if s != EXCLUDED)
+
+
+def split(segments, seed):
+    return sorted(random.Random(seed).sample(segments, math.ceil(len(segments) * SHARE)))
+
+
+def choose(steps, held, auc):
+    if EXCLUDED in held:
+        raise ValueError(f"held segments include {EXCLUDED}")
+    means = {k: statistics.mean(auc(k, s) for s in held) for k in steps}
+    return max(means, key=means.__getitem__), means
 
 
 def config(villa, segments, out_dir):

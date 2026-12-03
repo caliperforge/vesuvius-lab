@@ -50,6 +50,32 @@ def test_config_refuses_list_holding_0814():
         train_villa.config(VILLA, [*train_villa.segments(SOURCES), train_villa.EXCLUDED], "/out")
 
 
+def test_split_is_seeded_and_leaves_out_0814():
+    segments = train_villa.segments(SOURCES)
+    held = train_villa.split(segments, 0)
+    assert (len(segments), len(held)) == (23, 3)
+    assert set(held) <= set(segments)
+    assert train_villa.EXCLUDED not in held
+    assert held == sorted(held) == train_villa.split(segments, 0)
+    assert train_villa.split(segments, 1) != held
+
+
+def test_choose_scores_only_held_segments_once_by_mean_auc():
+    held = train_villa.split(train_villa.segments(SOURCES), 0)
+    table = {(5000, s): v for s, v in zip(held, (0.9, 0.5, 0.5))} | {(10000, s): 0.7 for s in held}
+    calls = []
+    step, means = train_villa.choose([5000, 10000], held, lambda k, s: calls.append((k, s)) or table[k, s])
+    assert sorted(calls) == sorted(table)
+    assert step == 10000
+    assert means == pytest.approx({5000: 1.9 / 3, 10000: 0.7})
+
+
+def test_choose_refuses_held_holding_0814():
+    held = [*train_villa.split(train_villa.segments(SOURCES), 0), train_villa.EXCLUDED]
+    with pytest.raises(ValueError, match=train_villa.EXCLUDED):
+        train_villa.choose([5000], held, lambda k, s: pytest.fail("scored before refusing"))
+
+
 def dry_run(tmp_path, monkeypatch, seconds_per_step):
     clock = [0.0]
 

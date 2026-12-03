@@ -36,6 +36,8 @@ def calls(tmp_path, monkeypatch):
 
         if "--ens" in argv:
             pairs = tuple(tuple(map(int, pair.split("@"))) for pair in flag("--ens").split(","))
+        elif "--trained" in argv:
+            pairs = ((run.TRAINED, int(flag("--step"))),)
         else:
             step = int(flag("--step"))
             pairs = ((42, step), (43, step)) if "--ensemble" in argv else ((int(flag("--seed")), step),)
@@ -130,6 +132,7 @@ def test_rescore_fills_ranges_with_scorer_calls_only(calls, monkeypatch):
             ["--ens", "42@20000,42@75000,43@20000,43@75000"],
             "ens_42-20000_42-75000_43-20000_43-75000",
         ),
+        ("no0814@5000", ["--step", "5000", "--trained"], "no0814_step5000"),
     ],
 )
 def test_run_options_reach_modal(entry, flags, name, calls, monkeypatch):

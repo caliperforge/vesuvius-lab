@@ -148,6 +148,7 @@ def infer(pairs, gpu, segment, tta, layers):
     height, width = map(int, _out(*VILLA_PYTHON, "python", "-c", shape, output).split())
     input_hash = _input_hash(run.input_path(segment))
     record = run.record(pairs, gpu, card, batch_size, oom_retry, wall_seconds, peak, height, width, input_hash, segment, tta, layers)
+    record["checkpoint_sha256"] = [hashlib.sha256(Path(run.checkpoint(*pair)).read_bytes()).hexdigest() for pair in pairs]
     Path(output).with_suffix(".json").write_text(json.dumps(record, indent=2))
     VOLUME.commit()
     return record
@@ -217,6 +218,7 @@ def _follow(proc, out):
 
 @app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=86400, cpu=12, memory=32768)
 def villa_train(segments, dry_run):
+    start = time.monotonic()
     for seg in segments:
         tiny.fetch_labels(seg, Path("/vol/ink_9um", seg))
     VOLUME.commit()
@@ -228,7 +230,8 @@ def villa_train(segments, dry_run):
     (out / "config.json").write_text(json.dumps(config, indent=2))
     proc = subprocess.Popen([*VILLA_PYTHON, "python", "-m", "vesuvius.ink_detection.training.train", str(out / "config.json")], cwd=VILLA)
     if not dry_run:
-        return _follow(proc, out)
+        _follow(proc, out)
+        return time.monotonic() - start
     try:
         return train_villa.measure(out, config["num_iterations"])
     finally:
@@ -239,6 +242,7 @@ def villa_train(segments, dry_run):
 def main(
     seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = "",
     ens: str = "", tta: bool = False, layers: str = "", train: str = "", contest: str = "a", villa: str = "",
+    trained: bool = False,
 ):
     # The container's Python lacks imagecodecs, and it imports this module.
     import imagecodecs
@@ -252,7 +256,12 @@ def main(
         srcs = json.loads(Path("data/bank/sources.json").read_text())
         segs = train_villa.segments(srcs)
         list(fetch.starmap((seg, *run.sync(seg, srcs[seg]["src"]), ()) for seg in segs))
-        villa_train.remote(segs, villa == "dry")
+        if villa == "dry":
+            villa_train.remote(segs, True)
+            return
+        seconds = villa_train.remote(segs, False)
+        Path("data/villa_no0814").mkdir(parents=True, exist_ok=True)
+        Path("data/villa_no0814/train.json").write_text(json.dumps({"segments": segs, "seconds": seconds, "cost": run.cost("T4", seconds)}))
         return
     if train:
         c = h2h.CONTESTS[contest]
@@ -270,7 +279,7 @@ def main(
     if ens:
         pairs = tuple((int(s), int(t)) for s, t in (pair.split("@") for pair in ens.split(",")))
     else:
-        pairs = ((42, step), (43, step)) if ensemble else ((seed, step),)
+        pairs = ((42, step), (43, step)) if ensemble else ((run.TRAINED if trained else seed, step),)
     window = tuple(map(int, layers.split("-"))) if layers else None
     source, dest = run.sync(segment, src)
     fetch.remote(segment, source, dest, pairs)

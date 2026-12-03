@@ -48,10 +48,15 @@ def test_mixed_step_ensemble_command():
         (((42, 20000), (43, 20000)), "w035_ensemble_step20000"),
         (((43, 20000), (42, 20000)), "w035_ens_43-20000_42-20000"),
         (((42, 20000), (43, 75000)), "w035_ens_42-20000_43-75000"),
+        (((run.TRAINED, 5000),), "w035_no0814_step5000"),
     ],
 )
 def test_name(pairs, name):
     assert run.name(pairs) == name
+
+
+def test_trained_checkpoint():
+    assert run.checkpoint(run.TRAINED, 5000) == "/vol/villa_no0814/full/ckpt_005000.pth"
 
 
 def test_ensemble_command():

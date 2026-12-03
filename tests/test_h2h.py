@@ -15,7 +15,17 @@ import pytest
 import tifffile
 import zarr
 
-from scrolllab import h2h, holdbacks, models, records, render, run, score
+from scrolllab import (
+    board,
+    h2h,
+    holdbacks,
+    models,
+    records,
+    render,
+    run,
+    score,
+    train_villa,
+)
 from tests import test_holdbacks
 from tests.test_holdbacks import ATTRS, group_files
 from tests.test_models import RESULT, Sdk
@@ -606,6 +616,42 @@ def test_contest_b_crop_refused(contest_b, monkeypatch):
         run_h2h(monkeypatch, "--contest", "b", "crop")
     assert refused.value.code != 0
     assert [p.name for p in Path("data/h2h_b").iterdir()] == ["tiles.json"]
+
+
+def test_contest_b_crop_of_trained_checkpoint_parses_as_stage_contract(contest_b, monkeypatch):
+    run_h2h(monkeypatch, "--contest", "b", "tiles")
+    name = "pherc0814-46527_no0814_step5000"
+    Path("data/runs", name).mkdir(parents=True)
+    pred = np.random.default_rng(1).integers(0, 256, SHAPE_B, np.uint8)
+    tifffile.imwrite(Path("data/runs", name, f"{name}.tif"), pred)
+    sha = ["a" * 64]
+    records.write_run(Path("data/runs", name, "run.json"), RECORD | {"options": {"card": "Tesla T4", "checkpoint_sha256": sha}})
+    Path("data/villa_no0814").mkdir()
+    Path("data/villa_no0814/train.json").write_text(json.dumps({"segments": ["pherc0139-a"], "seconds": 7200.0, "cost": 1.2}))
+    run_h2h(monkeypatch, "--contest", "b", "crop", "--runs", "no0814@5000")
+    probs, record = h2h.read_stage(Path("data/h2h_b/villa_no0814_step5000"), 60, 64)
+    assert np.array_equal(np.rint(probs.astype(np.float32) * 255), np.stack(windows(pred, read_tiles("data/h2h_b"))))
+    assert record["checkpoint"] == ["/vol/villa_no0814/full/ckpt_005000.pth"]
+    assert record["options"] == {"run": "no0814@5000", "segments": ["pherc0139-a"], "gpu_hours": 2.0, "train_cost": 1.2, "checkpoint_sha256": sha}
+    assert (record["seconds"], record["cost"]) == (10.0, 0.5)
+
+
+def test_checkpoint_scores_only_held_segments_on_supervision_masks(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    srcs = json.loads((Path(__file__).parents[1] / "data/bank/sources.json").read_text())
+    Path("sources.json").write_text(json.dumps(srcs))
+    fetched, scored = [], []
+    monkeypatch.setattr(h2h, "fetch", lambda segment, path: fetched.append((segment, path)))
+    monkeypatch.setattr(
+        board, "infer_and_score", lambda segment, entry, source: scored.append((segment, entry, source)) or {"auc": 1 - int(entry.split("@")[1]) / 10**5}
+    )
+    run_h2h(monkeypatch, "checkpoint", "--steps", "5000,10000", "--bank-sources", "sources.json")
+    held = train_villa.split(train_villa.segments(srcs), 0)
+    paths = {s: [holdbacks.LABELS / f"{s}_{n}.zarr" for n in ("inklabels", "supervision_mask")] for s in held}
+    assert fetched == [(s, p) for s in held for p in paths[s]]
+    assert scored == [(s, f"no0814@{k}", {"src": srcs[s]["src"], "labels": paths[s][0], "mask": paths[s][1]}) for k in (5000, 10000) for s in held]
+    assert json.loads(capsys.readouterr().out) == {"step": 5000, "held": held, "auc": {"5000": 0.95, "10000": 0.9}}
+    assert not Path("data").exists()
 
 
 def test_no_tile_size_left_outside_contests():
