@@ -333,6 +333,12 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
             "outlined 256 x 256 square at rows and columns 384-639;",
             {"modes": ["flat", "sheet", "rgb"], "view": 256, "shown": 1024},
         ),
+        (
+            ["--xsec", "--stretch"],
+            [(16, 1024)] * 6,
+            "outlined 256 x 256 square at rows and columns 384-639;",
+            {"modes": ["xsec", "stretch"], "view": 256, "shown": 1024},
+        ),
     ],
 )
 def test_ask_records_modes_and_view(flags, shapes, square, options, scan, monkeypatch):
@@ -402,6 +408,8 @@ def test_ask_retries_a_failed_answer_once_then_records_failed_tile(bad, scan, mo
         ["--backend", "other"],
         ["--rgb"],
         ["--flat", "--rgb"],
+        ["--stretch"],
+        ["--flat", "--stretch"],
         ["--view", "64"],
         ["--view", "67"],
         ["--stats", "--layers", "0-1"],
