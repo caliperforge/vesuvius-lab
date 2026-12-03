@@ -368,6 +368,8 @@ def main():
         view = c.view if args.view is None else args.view
         if "rgb" in modes and "sheet" not in modes:
             parser.error("--rgb colours the --sheet panels, so it needs --sheet")
+        if "stretch" in modes and not {"xsec", "sheet", "stats"} & set(modes):
+            parser.error("--stretch contrast-stretches --xsec, --sheet and --stats, so it needs one of them")
         if view < c.size + 2 or (view - c.size) % 2:
             parser.error(f"--view {view} needs at least {c.size + 2} px and an even margin around the {c.size} px tile")
         if layers[1] - layers[0] < 2 and {"stats", "xsec"} & set(modes):

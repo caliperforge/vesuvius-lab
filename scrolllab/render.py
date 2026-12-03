@@ -4,7 +4,7 @@ import imagecodecs
 import numpy as np
 
 MODES = ("flat", "xsec", "sheet", "stats")
-FLAGS = (*MODES, "rgb")
+FLAGS = (*MODES, "rgb", "stretch")
 STRETCH = 8
 LONG_EDGE = 2576
 GUTTER = 4
@@ -28,6 +28,9 @@ SENTENCES = {
     " (low) to yellow (high) as on the strip beneath each: the standard deviation from 0 to half the grey range, the layer of the maximum"
     " from {a} to {last}, the range max - min from 0 to the full grey range, and the mean absolute change between neighbouring layers"
     " from 0 to the full grey range.",
+    "stretch": "Each xsec image, sheet panel and stats map is contrast-stretched to its own 1st-99th percentile in place of the fixed ranges"
+    " above, so brightness and colour are not comparable across images; the numbers under each stats strip are its low and high ends, in"
+    " grey units or, for the layer of the maximum, layers.",
 }
 
 
@@ -54,8 +57,12 @@ def frame(image, start, square):
     return image
 
 
-def grey(v, m):
-    return np.rint(v / m * 255).astype(np.uint8)
+def grey(v, lo, hi):
+    return np.rint(np.clip((v - lo) / np.where(hi > lo, hi - lo, np.inf), 0, 1) * 255).astype(np.uint8)
+
+
+def bounds(v):
+    return np.percentile(v, (1, 99), axis=(-2, -1), keepdims=True)
 
 
 def label(number):
@@ -66,24 +73,26 @@ def label(number):
 def flat(pooled, size, shown, m):
     n, view = len(pooled), pooled.shape[1]
     idx = np.arange(shown) * view // shown
-    return [frame(grey(v[np.ix_(idx, idx)], m), *outline(size, view, shown)) for v in (pooled.mean(0), *(pooled[n * k // 4] for k in (1, 2, 3)))]
+    return [frame(grey(v[np.ix_(idx, idx)], 0, m), *outline(size, view, shown)) for v in (pooled.mean(0), *(pooled[n * k // 4] for k in (1, 2, 3)))]
 
 
-def xsec(pooled, size, shown, m):
+def xsec(pooled, size, shown, m, stretch):
     view = pooled.shape[1]
     start, square = outline(size, view, shown)
     at = [(view - size) // 2 + size * k // 4 for k in (1, 2, 3)]
-    images = [grey(cut, m).repeat(STRETCH, 0).repeat(shown // view, 1) for cut in (*(pooled[:, i] for i in at), *(pooled[:, :, i] for i in at))]
+    cuts = (*(pooled[:, i] for i in at), *(pooled[:, :, i] for i in at))
+    images = [grey(cut, *(bounds(cut) if stretch else (0, m))).repeat(STRETCH, 0).repeat(shown // view, 1) for cut in cuts]
     for image in images:
         image[:, [start - 1, start + square]] = 255
     return images
 
 
-def sheet(pooled, size, shown, m, a, rgb):
+def sheet(pooled, size, shown, m, a, rgb, stretch):
     n, view = len(pooled), pooled.shape[1]
     cols, p = layout(n, shown)
     idx, k = np.arange(p) * view // p, np.arange(n)
-    panels = grey(pooled[np.ix_(k, idx, idx)], m)
+    stack = pooled[np.ix_(k, idx, idx)]
+    panels = grey(stack, *(bounds(stack) if stretch else (0, m)))
     panels = np.stack([panels[np.maximum(k - 1, 0)], panels, panels[np.minimum(k + 1, n - 1)]], -1) if rgb else panels[..., None]
     out = np.zeros((-(-n // cols) * (p + GUTTER) - GUTTER, cols * (p + GUTTER) - GUTTER, panels.shape[-1]), np.uint8)
     for i, panel in enumerate(panels):
@@ -99,12 +108,24 @@ def stats(pooled):
     return np.stack([pooled.std(0), pooled.argmax(0), pooled.max(0) - pooled.min(0), np.abs(np.diff(pooled, axis=0)).mean(0)])
 
 
-def maps(pooled, size, shown, m):
+def band(lo, hi, shown):
+    left, right = label(lo), label(hi)
+    out = np.zeros((left.shape[0], shown, 3), np.uint8)
+    out[:, : left.shape[1]] = left[..., None]
+    out[:, shown - right.shape[1] :] = right[..., None]
+    return out
+
+
+def maps(pooled, size, shown, m, a, stretch):
     n, view = len(pooled), pooled.shape[1]
     idx = np.arange(shown) * view // shown
-    scaled = np.clip(stats(pooled) / np.array([m / 2, n - 1, m, m])[:, None, None], 0, 1)
+    values = stats(pooled)
+    lo, hi = bounds(values).reshape(2, 4) if stretch else np.array([(0, 0, 0, 0), (m / 2, n - 1, m, m)])
     legend = np.broadcast_to(VIRIDIS[np.arange(shown) * len(VIRIDIS) // shown], (LEGEND, shown, 3))
-    return [np.vstack([frame(VIRIDIS[np.rint(v[np.ix_(idx, idx)] * 255).astype(int)], *outline(size, view, shown)), legend]) for v in scaled]
+    images = [np.vstack([frame(VIRIDIS[grey(v[np.ix_(idx, idx)], low, high)], *outline(size, view, shown)), legend]) for v, low, high in zip(values, lo, hi)]
+    if not stretch:
+        return images
+    return [np.vstack([image, band(round(low) + o, round(high) + o, shown)]) for image, low, high, o in zip(images, lo, hi, (0, a, 0, 0))]
 
 
 def check(arrays):
@@ -115,12 +136,12 @@ def check(arrays):
 
 
 def arrays(level, tile, a, b, size, view, shown, modes):
-    pooled, m = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max
+    pooled, m, stretch = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max, "stretch" in modes
     build = {
         "flat": lambda: flat(pooled, size, shown, m),
-        "xsec": lambda: xsec(pooled, size, shown, m),
-        "sheet": lambda: [sheet(pooled, size, shown, m, a, "rgb" in modes)],
-        "stats": lambda: maps(pooled, size, shown, m),
+        "xsec": lambda: xsec(pooled, size, shown, m, stretch),
+        "sheet": lambda: [sheet(pooled, size, shown, m, a, "rgb" in modes, stretch)],
+        "stats": lambda: maps(pooled, size, shown, m, a, stretch),
     }
     return [image for mode in MODES if mode in modes for image in build[mode]()]
 
@@ -137,4 +158,4 @@ def describe(modes, a, b, size, view, shown):
     cuts = ", ".join(str(((view - size) // 2 + size * k // 4) * shown // view) for k in (1, 2, 3))
     colour = "red, green and blue show the layer before, the layer itself and the layer after" if "rgb" in modes else "brighter is denser"
     fields = {"shown": shown, "cuts": cuts, "stretch": STRETCH, "a": a, "last": b - 1, "p": p, "cols": cols, "pstart": pstart, "pend": pstart + psquare - 1, "colour": colour}
-    return " ".join(SENTENCES[mode].format(the="The next" if i else "The", **fields) for i, mode in enumerate(m for m in MODES if m in modes))
+    return " ".join(SENTENCES[mode].format(the="The next" if i else "The", **fields) for i, mode in enumerate(m for m in SENTENCES if m in modes))
