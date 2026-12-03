@@ -335,7 +335,7 @@ def test_ask_output_parses_as_stage_contract(scan, monkeypatch):
             ["--xsec", "--sheet", "--rgb", "--stats", "--view", "1040"],
             [(16, 1040)] * 6 + [(1040, 2084, 3)] + [(1056, 1040, 3)] * 4,
             "outlined 64 x 64 square at rows and columns 488-551;",
-            {"modes": ["xsec", "sheet", "stats", "rgb"], "view": 1040, "shown": 1040},
+            {"modes": ["xsec", "sheet", "stats", "rgb"], "view": 1040, "shown": 1040, "panel": [1040] * 60, "sheets": [1] * 60},
         ),
         (
             ["--rgb", "--sheet", "--flat"],
@@ -462,7 +462,8 @@ def test_render_shows_padded_view_centred_on_tile_with_outline(contest):
     expected = padded[:, 64 : 64 + c.view, 128 : 128 + c.view].repeat(r, 1).repeat(r, 2).astype(np.uint8)
     lo, hi = 383, 640
     expected[:, [lo, hi], lo : hi + 1] = expected[:, lo : hi + 1, [lo, hi]] = 255
-    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown, ["flat"])]
+    pngs, _ = render.images(level, {"y": 64, "x": 128}, 0, 4, c.size, c.view, c.shown, ["flat"])
+    shown = [imagecodecs.png_decode(png) for png in pngs]
     assert [v.shape for v in shown] == [(1024, 1024)] * 4
     assert np.array_equal(np.stack(shown), expected)
     assert (expected[:, 0] == 128).all() and (expected[:, -1] == 128).all() and (expected[:, :, -1] == 128).all()
@@ -474,7 +475,8 @@ def test_xsec_cuts_rows_then_columns_with_depth_down_and_square_marked():
     cuts = [view[:, i] for i in (112, 128, 144)] + [view[:, :, i] for i in (112, 128, 144)]
     expected = np.stack(cuts).astype(np.uint8).repeat(8, 1).repeat(4, 2)
     expected[:, :, [383, 640]] = 255
-    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 128, "x": 128}, 0, 3, 64, 256, 1024, ["xsec"])]
+    pngs, _ = render.images(level, {"y": 128, "x": 128}, 0, 3, 64, 256, 1024, ["xsec"])
+    shown = [imagecodecs.png_decode(png) for png in pngs]
     assert [v.shape for v in shown] == [(24, 1024)] * 6
     assert np.array_equal(np.stack(shown), expected)
 
@@ -484,7 +486,7 @@ def test_xsec_cuts_rows_then_columns_with_depth_down_and_square_marked():
 def test_sheet_fits_long_edge_with_numbered_outlined_panels(view, modes, channels):
     a, n, p = 1, 27, 426
     level = np.broadcast_to(np.repeat(np.arange(a + n) * 8, 4).astype(np.uint8)[:, None, None], (4 * (a + n), 64, 64))
-    [png] = render.images(level, {"y": 0, "x": 0}, a, a + n, 64, view, view * max(1, 1024 // view), modes)
+    [png], _ = render.images(level, {"y": 0, "x": 0}, a, a + n, 64, view, view * max(1, 1024 // view), modes)
     sheet = np.atleast_3d(imagecodecs.png_decode(png))
     assert sheet.shape == (5 * p + 16, 2576, len(channels))
     start, square = (view - 64) // 2 * p // view, 64 * p // view
@@ -503,7 +505,8 @@ def test_stats_gives_known_column_through_viridis_with_legend():
     assert render.VIRIDIS.shape == (256, 3)
     assert render.VIRIDIS[[0, -1]].tolist() == [[0x44, 0x01, 0x54], [0xFD, 0xE7, 0x25]]
     level = np.broadcast_to(np.repeat(np.array([10, 30, 10, 30], np.uint8), 4)[:, None, None], (16, 256, 256))
-    shown = [imagecodecs.png_decode(png) for png in render.images(level, {"y": 96, "x": 96}, 0, 4, 64, 256, 1024, ["stats"])]
+    pngs, _ = render.images(level, {"y": 96, "x": 96}, 0, 4, 64, 256, 1024, ["stats"])
+    shown = [imagecodecs.png_decode(png) for png in pngs]
     for image, i in zip(shown, [20, 85, 20, 20], strict=True):
         expected = np.broadcast_to(render.VIRIDIS[i], (1024, 1024, 3)).copy()
         expected[[383, 640], 383:641] = expected[383:641, [383, 640]] = 255

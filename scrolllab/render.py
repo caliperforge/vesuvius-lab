@@ -10,6 +10,7 @@ LONG_EDGE = 2576
 GUTTER = 4
 LEGEND = 16
 SCALE = 4
+MAX_BASE64 = 9_000_000
 FONT = (
     "111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
     "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111",
@@ -22,7 +23,7 @@ SENTENCES = {
     "xsec": "{the} 6 images (xsec) are cross-sections through the depth of the {shown} x {shown} view, the first 3 along its rows {cuts}"
     " and the last 3 along its columns {cuts}: depth runs down at {stretch} px per layer from layer {a} at the top, the view runs across,"
     " brighter is denser, and white lines mark the outlined square's edges.",
-    "sheet": "{the} image (sheet) is a contact sheet of layers {a}-{last}, one {p} x {p} panel of the view per layer, {cols} to a row,"
+    "sheet": "{the} {sheets} (sheet) {is} a contact sheet of layers {a}-{last}{split}, one {p} x {p} panel of the view per layer, {cols} to a row,"
     " each numbered top left with its layer and outlining the square at rows and columns {pstart}-{pend}; {colour}.",
     "stats": "{the} 4 images (stats) colour each pixel of the {shown} x {shown} view by a statistic over layers {a}-{last}, from dark purple"
     " (low) to yellow (high) as on the strip beneath each: the standard deviation from 0 to half the grey range, the layer of the maximum"
@@ -87,17 +88,16 @@ def xsec(pooled, size, shown, m, stretch):
     return images
 
 
-def sheet(pooled, size, shown, m, a, rgb, stretch):
+def sheet(pooled, size, m, a, rgb, stretch, p, cols, ks):
     n, view = len(pooled), pooled.shape[1]
-    cols, p = layout(n, shown)
-    idx, k = np.arange(p) * view // p, np.arange(n)
-    stack = pooled[np.ix_(k, idx, idx)]
+    idx, k = np.arange(p) * view // p, np.asarray(ks)
+    stack = pooled[np.ix_(np.arange(n), idx, idx)]
     panels = grey(stack, *(bounds(stack) if stretch else (0, m)))
-    panels = np.stack([panels[np.maximum(k - 1, 0)], panels, panels[np.minimum(k + 1, n - 1)]], -1) if rgb else panels[..., None]
-    out = np.zeros((-(-n // cols) * (p + GUTTER) - GUTTER, cols * (p + GUTTER) - GUTTER, panels.shape[-1]), np.uint8)
+    panels = np.stack([panels[np.maximum(k - 1, 0)], panels[k], panels[np.minimum(k + 1, n - 1)]], -1) if rgb else panels[k, ..., None]
+    out = np.zeros((-(-len(k) // cols) * (p + GUTTER) - GUTTER, cols * (p + GUTTER) - GUTTER, panels.shape[-1]), np.uint8)
     for i, panel in enumerate(panels):
         frame(panel, *outline(size, view, p))
-        tag = label(a + i)
+        tag = label(a + k[i])
         panel[: tag.shape[0], : tag.shape[1]] = tag[..., None]
         y, x = i // cols * (p + GUTTER), i % cols * (p + GUTTER)
         out[y : y + p, x : x + p] = panel
@@ -135,27 +135,65 @@ def check(arrays):
         raise ValueError(f"{len(arrays)} images is more than 20, so no side may pass 3000 px")
 
 
-def arrays(level, tile, a, b, size, view, shown, modes):
-    pooled, m, stretch = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max, "stretch" in modes
-    build = {
+def b64(png):
+    return 4 * math.ceil(len(png) / 3)
+
+
+def encode(arrays):
+    pngs = [imagecodecs.png_encode(image) for image in arrays]
+    for png in pngs:
+        if b64(png) > MAX_BASE64:
+            raise ValueError(f"an image of {b64(png)} bytes in base64 passes the {MAX_BASE64} byte cap")
+    return pngs
+
+
+def shrink(pooled, size, shown, m, a, rgb, stretch):
+    n, ps = len(pooled), [layout(len(pooled), shown)[1]]
+    while int(ps[-1] * 0.85) >= 256:
+        ps.append(int(ps[-1] * 0.85))
+    for parts in (1, 2):
+        half = -(-n // parts)
+        cols = layout(half, shown)[0]
+        for p in ps:
+            sheets = [sheet(pooled, size, m, a, rgb, stretch, p, cols, range(i, min(i + half, n))) for i in range(0, n, half)]
+            if all(b64(imagecodecs.png_encode(s)) <= MAX_BASE64 for s in sheets):
+                return sheets, (p, parts)
+    raise ValueError(f"a sheet of {n} layers passes the {MAX_BASE64} byte cap even as 2 images of {ps[-1]} px panels")
+
+
+def build(pooled, size, shown, m, a, modes, sheets):
+    stretch = "stretch" in modes
+    parts = {
         "flat": lambda: flat(pooled, size, shown, m),
         "xsec": lambda: xsec(pooled, size, shown, m, stretch),
-        "sheet": lambda: [sheet(pooled, size, shown, m, a, "rgb" in modes, stretch)],
+        "sheet": sheets,
         "stats": lambda: maps(pooled, size, shown, m, a, stretch),
     }
-    return [image for mode in MODES if mode in modes for image in build[mode]()]
+    return [image for mode in MODES if mode in modes for image in parts[mode]()]
+
+
+def arrays(level, tile, a, b, size, view, shown, modes):
+    pooled, m = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max
+    cols, p = layout(b - a, shown)
+    return build(pooled, size, shown, m, a, modes, lambda: [sheet(pooled, size, m, a, "rgb" in modes, "stretch" in modes, p, cols, range(b - a))])
 
 
 def images(level, tile, a, b, size, view, shown, modes):
-    views = arrays(level, tile, a, b, size, view, shown, modes)
+    pooled, m = window(level, tile, a, b, size, view), np.iinfo(level.dtype).max
+    sheets, fit = shrink(pooled, size, shown, m, a, "rgb" in modes, "stretch" in modes) if "sheet" in modes else ([], None)
+    views = build(pooled, size, shown, m, a, modes, lambda: sheets)
     check(views)
-    return [imagecodecs.png_encode(image) for image in views]
+    return encode(views), fit
 
 
-def describe(modes, a, b, size, view, shown):
-    cols, p = layout(b - a, shown)
+def describe(modes, a, b, size, view, shown, fit):
+    p, parts = fit or (layout(b - a, shown)[1], 1)
+    half = -(-(b - a) // parts)
+    cols = layout(half, shown)[0]
     pstart, psquare = outline(size, view, p)
     cuts = ", ".join(str(((view - size) // 2 + size * k // 4) * shown // view) for k in (1, 2, 3))
     colour = "red, green and blue show the layer before, the layer itself and the layer after" if "rgb" in modes else "brighter is denser"
+    split = f", layers {a}-{a + half - 1} in the first and {a + half}-{b - 1} in the second" if parts == 2 else ""
     fields = {"shown": shown, "cuts": cuts, "stretch": STRETCH, "a": a, "last": b - 1, "p": p, "cols": cols, "pstart": pstart, "pend": pstart + psquare - 1, "colour": colour}
+    fields |= {"sheets": "2 images" if parts == 2 else "image", "is": "are" if parts == 2 else "is", "split": split}
     return " ".join(SENTENCES[mode].format(the="The next" if i else "The", **fields) for i, mode in enumerate(m for m in SENTENCES if m in modes))
