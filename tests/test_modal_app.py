@@ -193,6 +193,41 @@ def test_villa_full_writes_train_json(tmp_path, monkeypatch):
     }
 
 
+def test_villa_dry_puts_labels_and_output_on_v2_volume_and_never_commits(tmp_path, monkeypatch):
+    block = {
+        "segments_path": "/data/ink", "segments": ["pherc0139-a", "pherc1667-b"], "sampling_scroll": "0139",
+        "sampling_physical_segment_keys": {"pherc0139-a": "a", "pherc1667-b": "b"},
+        "sampling_representation_keys": {"pherc0139-a": "2um", "pherc1667-b": "2um"},
+    }
+    villa = {"num_iterations": 78125, "fixed_scroll_prior": {"target_batch_counts": {"0139": 29}}, "datasets": [block]}
+    (tmp_path / "villa.json").write_text(json.dumps(villa))
+    labels, out = tmp_path / "ink_9um", tmp_path / "villa_no0814/dry"
+    out.mkdir(parents=True)
+    (out / "sampling_observed.json").write_text(json.dumps({"training_step_completed": 400}))
+    fetched, measured, terminated = [], [], []
+
+    def fetch_labels(seg, root):
+        fetched.append((seg, root))
+        root.mkdir(parents=True)
+
+    def volume_commit():
+        raise AssertionError("committed /vol")
+
+    monkeypatch.setattr(modal_app, "V2", str(tmp_path))
+    monkeypatch.setattr(modal_app, "TRAIN_CONFIG", str(tmp_path / "villa.json"))
+    monkeypatch.setattr(modal_app, "VOLUME", SimpleNamespace(commit=volume_commit))
+    monkeypatch.setattr(modal_app.tiny, "fetch_labels", fetch_labels)
+    monkeypatch.setattr(modal_app.subprocess, "Popen", lambda *a, **k: SimpleNamespace(terminate=lambda: terminated.append(1)))
+    monkeypatch.setattr(modal_app.train_villa, "measure", lambda out, n: measured.append((out, n)) or (1.0, 21.7))
+    assert modal_app.villa_train.local(["pherc0139-a", "pherc1667-b"], True) == (1.0, 21.7)
+    assert not (out / "sampling_observed.json").exists()
+    assert fetched == [("pherc0139-a", labels / "pherc0139-a"), ("pherc1667-b", labels / "pherc1667-b")]
+    config = json.loads((out / "config.json").read_text())
+    assert [b["segments_path"] for b in config["datasets"]] == [str(labels)]
+    assert config["out_dir"] == str(out)
+    assert (measured, terminated) == ([(out, 78125)], [1])
+
+
 def test_follow_commits_after_each_new_or_rewritten_checkpoint_and_raises_on_nonzero_exit(tmp_path, monkeypatch):
     events, ckpt = [], tmp_path / "ckpt_005000.pth"
     polls = iter([None, None, None, 1])
@@ -220,3 +255,22 @@ def test_tiny_run_declares_three_hours_and_32_gb(monkeypatch):
     monkeypatch.setattr(modal.App, "function", spy)
     importlib.reload(modal_app)
     assert (declared["tiny_run"]["timeout"], declared["tiny_run"]["memory"]) == (10800, 32768)
+
+
+def test_villa_train_mounts_v2_volume_beside_scrolls(monkeypatch):
+    declared, function, from_name, named = {}, modal.App.function, modal.Volume.from_name, []
+
+    def spy(self, **kwargs):
+        decorate = function(self, **kwargs)
+
+        def record(f):
+            declared[f.__name__] = kwargs
+            return decorate(f)
+
+        return record
+
+    monkeypatch.setattr(modal.App, "function", spy)
+    monkeypatch.setattr(modal.Volume, "from_name", lambda name, **kw: named.append((name, kw)) or from_name(name, **kw))
+    importlib.reload(modal_app)
+    assert ("scrolls-v2", {"create_if_missing": True, "version": 2}) in named
+    assert declared["villa_train"]["volumes"] == {"/vol": modal_app.VOLUME, "/v2": modal_app.V2_VOLUME}
