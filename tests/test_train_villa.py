@@ -32,14 +32,14 @@ KEYS = ("segments", "surface_volume_paths", "sampling_physical_segment_keys", "s
 def test_config_leaves_out_0814_while_sources_lists_it():
     assert train_villa.EXCLUDED in SOURCES
     segments = train_villa.segments(SOURCES)
-    config = train_villa.config(VILLA, segments, "/vol/villa_no0814/full")
+    config = train_villa.config(VILLA, segments, "/vol/villa_no0814/full", "/v2/ink_9um")
     for key in KEYS:
         assert sorted(s for b in config["datasets"] for s in b[key]) == segments
     assert [b["sampling_scroll"] for b in config["datasets"]] == ["0139", "1667", "Paris4"]
     assert config["fixed_scroll_prior"]["target_batch_counts"] == {"0139": 29, "1667": 22, "Paris4": 11}
     assert config["batch_size"] == 62
     assert config["out_dir"] == "/vol/villa_no0814/full"
-    assert config["datasets"][0]["segments_path"] == "/vol/ink_9um"
+    assert {b["segments_path"] for b in config["datasets"]} == {"/v2/ink_9um"}
     assert config["datasets"][0]["surface_volume_paths"]["pherc0139-w016"] == "/vol/pherc0139-w016/pherc0139-w016_9um.zarr"
     assert (config["num_iterations"], config["save_every"]) == (78125, 5000)
     assert (VILLA["batch_size"], len(VILLA["datasets"])) == (64, 5)
@@ -47,7 +47,7 @@ def test_config_leaves_out_0814_while_sources_lists_it():
 
 def test_config_refuses_list_holding_0814():
     with pytest.raises(ValueError, match=train_villa.EXCLUDED):
-        train_villa.config(VILLA, [*train_villa.segments(SOURCES), train_villa.EXCLUDED], "/out")
+        train_villa.config(VILLA, [*train_villa.segments(SOURCES), train_villa.EXCLUDED], "/out", "/labels")
 
 
 def test_split_is_seeded_and_leaves_out_0814():

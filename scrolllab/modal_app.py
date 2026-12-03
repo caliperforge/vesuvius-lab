@@ -14,6 +14,7 @@ import zarr
 from scrolllab import chunks, pool, records, run, score, tiny, train_villa
 
 VILLA = "/villa/vesuvius"
+V2 = "/v2"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
 TRAIN_CONFIG = f"{VILLA}/src/vesuvius/ink_detection/configs/aligned21_hybrid_3d2d.json"
 
@@ -37,6 +38,7 @@ IMAGE = (
     .add_local_python_source("scrolllab")
 )
 VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
+V2_VOLUME = modal.Volume.from_name("scrolls-v2", create_if_missing=True, version=2)
 
 app = modal.App("scrolllab")
 
@@ -216,17 +218,17 @@ def _follow(proc, out):
         raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
 
-@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=86400, cpu=12, memory=32768)
+@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME, V2: V2_VOLUME}, timeout=86400, cpu=12, memory=32768)
 def villa_train(segments, dry_run):
     start = time.monotonic()
+    labels = Path(V2, "ink_9um")
     for seg in segments:
-        tiny.fetch_labels(seg, Path("/vol/ink_9um", seg))
-    VOLUME.commit()
-    out = Path("/vol/villa_no0814", "dry" if dry_run else "full")
+        tiny.fetch_labels(seg, labels / seg)
+    out = Path(V2 if dry_run else "/vol", "villa_no0814", "dry" if dry_run else "full")
     if dry_run and out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
-    config = train_villa.config(json.loads(Path(TRAIN_CONFIG).read_text()), segments, str(out))
+    config = train_villa.config(json.loads(Path(TRAIN_CONFIG).read_text()), segments, str(out), str(labels))
     (out / "config.json").write_text(json.dumps(config, indent=2))
     proc = subprocess.Popen([*VILLA_PYTHON, "python", "-m", "vesuvius.ink_detection.training.train", str(out / "config.json")], cwd=VILLA)
     if not dry_run:
