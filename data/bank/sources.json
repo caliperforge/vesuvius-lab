@@ -1,0 +1,74 @@
+{
+  "pherc0139-w016": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000004-w029_2025010827/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w017": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250108000005-w030_2025010818/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w028": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260115000000-w044_2026011522/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w029": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260126000000-w045_2026012619/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w035": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w039": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260302000000-w039_2026030210/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w040": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20250831000000-w040_2025083102/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w041": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260108000000-w041_2026010816/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0139-w043": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0139/segments/20260112000000-w043_2026011217/surface-volumes/2.399um-0.22m-78keV-volume-20260102150214.zarr/"
+  },
+  "pherc0814-46527": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc0814/segments/20260226000000-46527_2um_try2/surface-volumes/2.399um-0.22m-78keV-volume-20260309142202.zarr/"
+  },
+  "pherc1667-w013": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20240304141531-w013_20240304141531_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "pherc1667-w018": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20240304144031-w018_20240304144031_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "pherc1667-w023": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20240304161941-w023_20240304161941_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "pherc1667-w028": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20251208130119-w028_20251208130119156_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "pherc1667-w029": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20251212185248-w029_20251212185248662_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "pherc1667-w031": {
+    "src": "s3://vesuvius-challenge-open-data/PHerc1667/segments/20251223230000-w031_2025122323_flatboi/surface-volumes/2.399um-0.22m-78keV-volume-20251217075048.zarr/"
+  },
+  "phercparis4-w00": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231016151002/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w01": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20230702185753/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w02": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231031143852/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w03": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231106155351/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w05": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231012184424/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w06": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231210121321/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w07": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20231007101619/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  },
+  "phercparis4-w09": {
+    "src": "s3://vesuvius-challenge-open-data/PHercParis4/segments/20230929220926/surface-volumes/2.4um-0.22m-78keV-volume-20260411134726.zarr/"
+  }
+}

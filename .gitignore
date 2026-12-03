@@ -6,3 +6,6 @@ data/*
 !data/h2h/
 data/h2h/*
 !data/h2h/sources.json
+!data/bank/
+data/bank/*
+!data/bank/sources.json
