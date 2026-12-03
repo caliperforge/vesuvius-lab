@@ -56,7 +56,6 @@ BASE = (
     .pip_install("awscli", "huggingface_hub==2.4.0", "numpy==2.5.5", "tifffile", "torch==2.15.0", "zarr==3.4.2")
 )
 IMAGE = BASE.add_local_python_source("scrolllab")
-# Modal refuses a build step after add_local_python_source, so scipy goes in below it.
 SANDBOX = BASE.pip_install("scipy").add_local_python_source("scrolllab")
 VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
 V2_VOLUME = modal.Volume.from_name("scrolls-v2", create_if_missing=True, version=2)
