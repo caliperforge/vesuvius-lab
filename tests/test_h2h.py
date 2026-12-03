@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import itertools
 import json
@@ -41,6 +40,7 @@ ARM_C = {"43@75000": ("seed43_step75000", (43,)), "ensemble@75000": ("ensemble_s
 GRID = np.arange(256).reshape(16, 16) / 255
 MODEL = Path("data/h2h/claude-opus-5-5")
 BANK = {"pherc4-d": (8, 1024, 1024)}
+UPLOADS = {}
 
 
 def answer(*blocks):
@@ -54,11 +54,15 @@ def text(grid):
 
 class Stub:
     def __init__(self, answers):
-        self.answers, self.calls, self.messages = answers, [], self
+        self.answers, self.calls, self.messages, self.files = answers, [], self, self
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
         return self.answers(len(self.calls) - 1)
+
+    def upload(self, *, file, expires_in_seconds):
+        UPLOADS[file[0]] = file[1]
+        return SimpleNamespace(id=file[0])
 
 
 def write_zarr(path, a):
@@ -183,7 +187,7 @@ def ask(monkeypatch, answers, *flags):
 
 
 def images(call):
-    return [base64.b64decode(b["source"]["data"]) for b in call["messages"][0]["content"] if b["type"] == "image"]
+    return [UPLOADS[b["source"]["file_id"]] for b in call["messages"][0]["content"] if b["type"] == "image"]
 
 
 def number(panel):
