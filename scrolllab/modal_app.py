@@ -11,10 +11,11 @@ import modal
 import torch
 import zarr
 
-from scrolllab import chunks, pool, records, run, score, tiny
+from scrolllab import chunks, pool, records, run, score, tiny, train_villa
 
 VILLA = "/villa/vesuvius"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
+TRAIN_CONFIG = f"{VILLA}/src/vesuvius/ink_detection/configs/aligned21_hybrid_3d2d.json"
 
 IMAGE = (
     modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
@@ -202,10 +203,42 @@ def tiny_run(train, tiles, commit, steps):
     }
 
 
+def _follow(proc, out):
+    seen = {}
+    while proc.poll() is None:
+        time.sleep(60)
+        if (stamps := {p: p.stat().st_mtime for p in out.glob("*.pth")}) != seen:
+            VOLUME.commit()
+            seen = stamps
+    VOLUME.commit()
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+
+
+@app.function(image=IMAGE, gpu="T4", volumes={"/vol": VOLUME}, timeout=86400, cpu=12, memory=32768)
+def villa_train(segments, dry_run):
+    for seg in segments:
+        tiny.fetch_labels(seg, Path("/vol/ink_9um", seg))
+    VOLUME.commit()
+    out = Path("/vol/villa_no0814", "dry" if dry_run else "full")
+    if dry_run and out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+    config = train_villa.config(json.loads(Path(TRAIN_CONFIG).read_text()), segments, str(out))
+    (out / "config.json").write_text(json.dumps(config, indent=2))
+    proc = subprocess.Popen([*VILLA_PYTHON, "python", "-m", "vesuvius.ink_detection.training.train", str(out / "config.json")], cwd=VILLA)
+    if not dry_run:
+        return _follow(proc, out)
+    try:
+        return train_villa.measure(out, config["num_iterations"])
+    finally:
+        proc.terminate()
+
+
 @app.local_entrypoint()
 def main(
     seed: int = 42, step: int = 20000, gpu: str = "T4", ensemble: bool = False, segment: str = "w035", src: str = "",
-    ens: str = "", tta: bool = False, layers: str = "", train: str = "", contest: str = "a",
+    ens: str = "", tta: bool = False, layers: str = "", train: str = "", contest: str = "a", villa: str = "",
 ):
     # The container's Python lacks imagecodecs, and it imports this module.
     import imagecodecs
@@ -213,6 +246,14 @@ def main(
 
     from scrolllab import h2h
 
+    if villa:
+        if villa not in ("dry", "full"):
+            raise ValueError(f"--villa takes dry or full, got {villa!r}")
+        srcs = json.loads(Path("data/bank/sources.json").read_text())
+        segs = train_villa.segments(srcs)
+        list(fetch.starmap((seg, *run.sync(seg, srcs[seg]["src"]), ()) for seg in segs))
+        villa_train.remote(segs, villa == "dry")
+        return
     if train:
         c = h2h.CONTESTS[contest]
         sources = json.loads(Path("data/holdbacks.json").read_text())
