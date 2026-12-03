@@ -27,14 +27,14 @@ def choose(steps, held, auc):
     return max(means, key=means.__getitem__), means
 
 
-def config(villa, segments, out_dir):
+def config(villa, segments, out_dir, labels):
     if EXCLUDED in segments:
         raise ValueError(f"training segments include {EXCLUDED}")
     blocks = []
     for block in villa["datasets"]:
         if names := [s for s in block["segments"] if s in segments]:
             blocks.append(block | {k: {s: block[k][s] for s in names} for k in KEYED} | {
-                "segments_path": "/vol/ink_9um",
+                "segments_path": labels,
                 "segments": names,
                 "surface_volume_paths": {s: run.input_path(s) for s in names},
             })
