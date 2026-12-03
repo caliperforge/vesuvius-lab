@@ -1,6 +1,5 @@
 import math
 
-import imagecodecs
 import numpy as np
 
 from scrolllab import crop, holdbacks, render
@@ -70,7 +69,7 @@ def pack(panels):
         y, x = i % (rows * cols) // cols * (shape[0] + render.GUTTER), i % cols * (shape[1] + render.GUTTER)
         images[i // (rows * cols)][y : y + shape[0], x : x + shape[1]] = p
     render.check(images)
-    return [imagecodecs.png_encode(image) for image in images]
+    return render.encode(images)
 
 
 def tokens(shape):

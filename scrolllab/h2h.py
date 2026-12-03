@@ -234,17 +234,18 @@ def ask_tile(backend, model, price, prefix, pngs, described, usage, c):
 
 def ask(backend, model, price, layers, levels, tiles, c, modes, examples, budget, seed, srcs, sealed):
     usage, failed, maps, digest = {key: 0 for key in ("input_tokens", "output_tokens", *models.CACHE)}, [], [], hashlib.sha256()
-    described = render.describe(modes, *layers, size=c.size, view=c.view, shown=c.shown)
-    prefix, shown = [], []
+    prefix, shown, fits = [], [], []
     if examples != "0":
         sheets, shown = build_bank(c.out / model, layers, c, modes, examples, budget, seed, srcs, sealed)
         text = BANK.format(k=len(sheets), n=len(shown), size=c.size, view=c.view, grid=GRID)
         prefix = [*blocks(sheets), {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
     start = time.monotonic()
     for i, tile in enumerate(tiles["tiles"]):
-        pngs = render.images(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown, modes=modes)
+        pngs, fit = render.images(levels[tile["segment"]], tile, *layers, size=c.size, view=c.view, shown=c.shown, modes=modes)
+        fits.append(fit)
         for png in pngs:
             digest.update(png)
+        described = render.describe(modes, *layers, size=c.size, view=c.view, shown=c.shown, fit=fit)
         grid = ask_tile(backend, model, price, prefix, pngs, described, usage, c)
         if grid is None:
             failed.append(i)
@@ -261,7 +262,8 @@ def ask(backend, model, price, layers, levels, tiles, c, modes, examples, budget
         "input_hash": digest.hexdigest(),
         "options": {"layers": layers, "price": price, "effort": "medium", **usage, "failed": failed, "shown": c.shown, "modes": modes, "view": c.view}
         | {"examples": len(shown), "cache_cost": cache}
-        | ({"subscription": True} if sdk else {}),
+        | ({"subscription": True} if sdk else {})
+        | ({"panel": [p for p, _ in fits], "sheets": [k for _, k in fits]} if "sheet" in modes else {}),
         "seconds": seconds,
         "cost": None if cache is None else (usage["input_tokens"] * price[0] + usage["output_tokens"] * price[1]) / 1e6 + cache,
     })
