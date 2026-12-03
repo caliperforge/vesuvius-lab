@@ -1,13 +1,17 @@
 import hashlib
 import json
+import resource
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from datetime import date
 from pathlib import Path
 
 import modal
+import numpy as np
 import torch
 import zarr
 
@@ -17,8 +21,23 @@ VILLA = "/villa/vesuvius"
 V2 = "/v2"
 VILLA_PYTHON = ["uv", "run", "--extra", "models", "--no-sync"]
 TRAIN_CONFIG = f"{VILLA}/src/vesuvius/ink_detection/configs/aligned21_hybrid_3d2d.json"
+ALLOWED = ("numpy", "scipy")
+CPU_SECONDS = 60
+CHILD = f"""
+import builtins, sys
+import numpy as np
 
-IMAGE = (
+def guard(name, globals=None, locals=None, fromlist=(), level=0):
+    if level or name.partition(".")[0] not in {ALLOWED!r}:
+        raise ImportError(name + " is refused")
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
+scope = dict(__builtins__=dict(vars(builtins), __import__=guard))
+exec(open(sys.argv[1] + "/detector.py").read(), scope)
+np.save(sys.argv[1] + "/grid.npy", np.asarray(scope["detect"](np.load(sys.argv[1] + "/crop.npy")), dtype=float))
+"""
+
+BASE = (
     modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
     .env({"DEBIAN_FRONTEND": "noninteractive"})
     .apt_install(
@@ -35,8 +54,9 @@ IMAGE = (
     )
     .run_commands("cd /villa/vesuvius && uv sync --extra models")
     .pip_install("awscli", "huggingface_hub==2.4.0", "numpy==2.5.5", "tifffile", "torch==2.15.0", "zarr==3.4.2")
-    .add_local_python_source("scrolllab")
 )
+IMAGE = BASE.add_local_python_source("scrolllab")
+SANDBOX = BASE.pip_install("scipy").add_local_python_source("scrolllab")
 VOLUME = modal.Volume.from_name("scrolls", create_if_missing=True)
 V2_VOLUME = modal.Volume.from_name("scrolls-v2", create_if_missing=True, version=2)
 
@@ -238,6 +258,27 @@ def villa_train(segments, dry_run):
         return train_villa.measure(out, config["num_iterations"])
     finally:
         proc.terminate()
+
+
+def _detect(code, crop, limit=CPU_SECONDS):
+    with tempfile.TemporaryDirectory() as tmp:
+        np.save(f"{tmp}/crop.npy", crop)
+        Path(tmp, "detector.py").write_text(code)
+        proc = subprocess.run(
+            [sys.executable, "-c", CHILD, tmp],
+            check=False,
+            capture_output=True,
+            text=True,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CPU, (limit, limit)),
+        )
+        if proc.returncode:
+            raise RuntimeError(proc.stderr)
+        return np.load(f"{tmp}/grid.npy")
+
+
+@app.function(image=SANDBOX, block_network=True, timeout=3600)
+def sandbox(code, crops):
+    return [_detect(code, c) for c in crops]
 
 
 @app.local_entrypoint()
