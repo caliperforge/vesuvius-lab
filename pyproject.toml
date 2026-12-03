@@ -11,6 +11,7 @@ dependencies = [
     "imagecodecs",
     "modal==1.6.4",
     "numpy",
+    "pyarrow",
     "tifffile",
     "torch",
     "zarr",

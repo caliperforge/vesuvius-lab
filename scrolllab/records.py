@@ -9,7 +9,7 @@ class Run:
     model: str
     checkpoint: str | list
     commit: str | list
-    input_hash: str
+    input_hash: str | list
     options: dict
     seconds: int | float
     cost: int | float | None
