@@ -346,6 +346,8 @@ def test_ask_records_modes_and_view(flags, shapes, square, options, scan, monkey
     assert len(calls) == 60
     assert all(len(images(call)) == len(shapes) and square in call["messages"][0]["content"][-1]["text"] for call in calls)
     assert [imagecodecs.png_decode(png).shape for png in images(calls[0])] == shapes
+    ending = render.SENTENCES["stretch"] + " Score only the outlined"
+    assert all((ending in call["messages"][0]["content"][-1]["text"]) == ("--stretch" in flags) for call in calls)
     _, record = h2h.read_stage(MODEL, 60, 64)
     assert {k: record["options"][k] for k in options} == options
 
