@@ -9,7 +9,10 @@ CELL = 8
 
 
 def segments(srcs, sealed):
-    listed = sorted(e.path.rsplit("/", 1)[-1] for e in crop.list_bucket_tree(crop.BUCKET, prefix=holdbacks.MASKS) if e.type == "directory")
+    entries = list(crop.list_bucket_tree(crop.BUCKET, prefix=holdbacks.MASKS, recursive=False))
+    listed = sorted(e.path.rsplit("/", 1)[-1] for e in entries if e.type == "directory")
+    if not listed:
+        raise ValueError(f"{holdbacks.MASKS} lists {len(entries)} entries and no segment folders")
     open_ = [s for s in listed if s not in sealed]
     missing = [s for s in open_ if "src" not in srcs.get(s, {})]
     if missing:

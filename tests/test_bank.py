@@ -1,12 +1,13 @@
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import imagecodecs
 import numpy as np
 import pytest
 
-from scrolllab import bank, h2h, holdbacks, models, render, score
+from scrolllab import bank, crop, h2h, holdbacks, models, render, score
 from tests import test_h2h
 from tests.test_h2h import BANK, MODEL, number, run_h2h, write_bank
 
@@ -42,6 +43,26 @@ def test_listed_segment_without_src_refused_before_any_call(scan, bucket, monkey
     with pytest.raises(ValueError, match=r"^--bank-sources has no src for pherc6-f, pherc7-g$"):
         run_h2h(monkeypatch, "ask", "--price", "5,25", "--examples", "10")
     assert not MODEL.exists()
+
+
+def test_segments_lists_folders_non_recursively_and_refuses_empty_listing(monkeypatch):
+    calls, folders = [], ["pherc1-a", "pherc4-d"]
+    listing = {
+        False: [SimpleNamespace(type="directory", path=f"{holdbacks.MASKS}/{s}") for s in folders],
+        True: [SimpleNamespace(type="file", path=f"{holdbacks.MASKS}/{s}/0") for s in folders],
+    }
+
+    def list_bucket_tree(bucket_id, **kwargs):
+        calls.append((bucket_id, kwargs))
+        return listing[kwargs.get("recursive", True)]
+
+    monkeypatch.setattr(crop, "list_bucket_tree", list_bucket_tree)
+    assert bank.segments({"pherc4-d": {"src": "pherc4-d_src"}}, SEALED) == {"pherc4-d": "pherc4-d_src"}
+    assert calls == [(crop.BUCKET, {"prefix": holdbacks.MASKS, "recursive": False})]
+    for entries, n in ((listing[True], 2), ([], 0)):
+        listing[False] = entries
+        with pytest.raises(ValueError, match=rf"^{holdbacks.MASKS} lists {n} entries and no segment folders$"):
+            bank.segments({}, SEALED)
 
 
 @pytest.mark.parametrize("n", [10, 50, 200])
