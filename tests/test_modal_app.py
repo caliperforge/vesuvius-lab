@@ -1,7 +1,9 @@
 import hashlib
 import importlib
 import json
+import os
 import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -174,6 +176,18 @@ def test_train_skips_training_when_checkpoint_exists(tmp_path, monkeypatch):
     assert calls == [[("pherc0814-46527", "s3://bkt/c.zarr/2/", "/vol/pherc0814-46527/pherc0814-46527.zarr/2", ())]]
     assert events == ["fetch", "tiny_run"]
     assert runs[0][-1] == 1200
+
+
+def test_follow_commits_after_each_new_or_rewritten_checkpoint_and_raises_on_nonzero_exit(tmp_path, monkeypatch):
+    events, ckpt = [], tmp_path / "ckpt_005000.pth"
+    polls = iter([None, None, None, 1])
+    steps = iter([lambda: ckpt.write_bytes(b"a"), lambda: None, lambda: os.utime(ckpt, (1, 1))])
+    monkeypatch.setattr(modal_app.time, "sleep", lambda s: events.append(f"sleep {s}") or next(steps)())
+    monkeypatch.setattr(modal_app, "VOLUME", SimpleNamespace(commit=lambda: events.append("commit")))
+    proc = SimpleNamespace(poll=lambda: next(polls), returncode=1, args=["train"])
+    with pytest.raises(subprocess.CalledProcessError):
+        modal_app._follow(proc, tmp_path)
+    assert events == ["sleep 60", "commit", "sleep 60", "sleep 60", "commit", "commit"]
 
 
 def test_tiny_run_declares_three_hours_and_32_gb(monkeypatch):
