@@ -18,7 +18,7 @@ RUN = {
 BOARD = {"villa_commit": "abc123", "checkpoint": "a.pth", "input_hash": "0" * 64, "card": "Tesla T4", "wall_seconds": 10.0, "cost_usd": 0.5, "batch_size": 4}
 
 
-@pytest.mark.parametrize("record", [RUN, {k: v for k, v in RUN.items() if k != "note"}, RUN | {"cost": None}])
+@pytest.mark.parametrize("record", [RUN, {k: v for k, v in RUN.items() if k != "note"}, RUN | {"cost": None}, RUN | {"input_hash": ["0" * 64, "1" * 64]}])
 def test_record_round_trips(record, tmp_path):
     records.write_run(tmp_path / "run.json", record)
     assert records.read_run(tmp_path / "run.json") == record
@@ -30,6 +30,7 @@ def test_record_round_trips(record, tmp_path):
         ({k: v for k, v in RUN.items() if k != "cost"}, "lacks cost"),
         (RUN | {"seconds": "30"}, "holds seconds as str"),
         (RUN | {"note": 3}, "holds note as int"),
+        (RUN | {"input_hash": 3}, "holds input_hash as int"),
         (RUN | {"card": "Tesla T4"}, "holds card, not a Run field"),
     ],
 )
